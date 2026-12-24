@@ -93,8 +93,15 @@ fun AboutHelpScreen(
 
             item {
                 InfoSectionCard(
-                    title = "YOLO26 Custom Dataset Classes",
+                    title = "YOLO26 Signal, Vehicle, Pedestrian & Road Sign Classes (27)",
                     body = YoloClassLabels.LABELS.joinToString("\n") { "• $it" },
+                )
+            }
+
+            item {
+                InfoSectionCard(
+                    title = "On-Device Face Age Group Estimation (Privacy Notice)",
+                    body = "Face detection (Google ML Kit) and Child/Adult age estimation (bundled FastFace INT8 ONNX, Apache 2.0) run strictly on-device in RAM. No face images are ever stored, logged, or uploaded. Age groups (Child < 18 / Adult >= 18) are approximate estimates — not exact age or biometric identification.",
                 )
             }
 

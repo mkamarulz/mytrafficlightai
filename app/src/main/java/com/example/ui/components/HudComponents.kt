@@ -42,11 +42,28 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.i18n.AppStrings
+import com.example.domain.model.AgeGroup
 import com.example.domain.model.AppLanguage
+import com.example.domain.model.DetectionCategory
+import com.example.domain.model.FaceDetectionResult
 import com.example.domain.model.SignalState
 import com.example.domain.model.TrackedDetection
+import com.example.domain.model.VehicleProximity
+import com.example.domain.model.YoloClassLabels
+import com.example.ui.theme.FaceAdultAccent
+import com.example.ui.theme.FaceAdultBorder
+import com.example.ui.theme.FaceAdultContainer
+import com.example.ui.theme.FaceChildAccent
+import com.example.ui.theme.FaceChildBorder
+import com.example.ui.theme.FaceChildContainer
 import com.example.ui.theme.HudBorderDark
 import com.example.ui.theme.HudSurfaceElevated
+import com.example.ui.theme.PedestrianAccent
+import com.example.ui.theme.PedestrianBorder
+import com.example.ui.theme.PedestrianContainer
+import com.example.ui.theme.RoadSignBorder
+import com.example.ui.theme.RoadSignContainer
+import com.example.ui.theme.RoadSignOrange
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalAmberBorder
 import com.example.ui.theme.SignalAmberContainer
@@ -60,6 +77,9 @@ import com.example.ui.theme.SignalUnknown
 import com.example.ui.theme.SignalUnknownBorder
 import com.example.ui.theme.SignalUnknownContainer
 import com.example.ui.theme.TelemetryCyan
+import com.example.ui.theme.VehicleBlue
+import com.example.ui.theme.VehicleBlueBorder
+import com.example.ui.theme.VehicleBlueContainer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -337,8 +357,31 @@ fun DetectionOverlayCanvas(
     detections: List<TrackedDetection>,
     showLaneGuide: Boolean,
     compactLabels: Boolean,
+    showVehicleProximity: Boolean = true,
+    faces: List<FaceDetectionResult> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
+    fun colorFor(det: TrackedDetection): Color = when {
+        det.category == DetectionCategory.ROAD_SIGN -> RoadSignOrange
+        det.category == DetectionCategory.PEDESTRIAN &&
+            showVehicleProximity &&
+            det.isInPath &&
+            det.proximity == VehicleProximity.CLOSE -> SignalAmber
+        det.category == DetectionCategory.PEDESTRIAN -> PedestrianAccent
+        det.category == DetectionCategory.VEHICLE &&
+            showVehicleProximity &&
+            det.isInPath &&
+            det.proximity == VehicleProximity.CLOSE -> SignalAmber
+        det.category == DetectionCategory.VEHICLE -> VehicleBlue
+        else -> signalPalette(det.signalState).color
+    }
+
+    fun colorForFace(face: FaceDetectionResult): Color = when (face.ageGroup) {
+        AgeGroup.CHILD -> FaceChildAccent
+        AgeGroup.ADULT -> FaceAdultAccent
+        AgeGroup.UNKNOWN -> SignalUnknown
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
@@ -371,17 +414,19 @@ fun DetectionOverlayCanvas(
                 )
             }
 
-            // Draw bounding boxes with crisp automotive corner reticles
+            // Draw bounding boxes with crisp automotive corner accents
             for (det in detections) {
                 val left = det.box.left * w
                 val top = det.box.top * h
                 val boxW = (det.box.right - det.box.left) * w
                 val boxH = (det.box.bottom - det.box.top) * h
-                val color = signalPalette(det.signalState).color
-                val strokeWidth = if (det.isPrimary) 5f else 3f
+                val color = colorFor(det)
+                val isCloseRoadUser = (det.category == DetectionCategory.VEHICLE || det.category == DetectionCategory.PEDESTRIAN) &&
+                    det.isInPath && det.proximity == VehicleProximity.CLOSE
+                val strokeWidth = if (det.isPrimary || isCloseRoadUser) 5f else 3f
 
                 drawRoundRect(
-                    color = color.copy(alpha = if (det.isPrimary) 0.16f else 0.08f),
+                    color = color.copy(alpha = if (det.isPrimary || isCloseRoadUser) 0.15f else 0.07f),
                     topLeft = Offset(left, top),
                     size = Size(boxW, boxH),
                     cornerRadius = CornerRadius(10f, 10f),
@@ -394,6 +439,28 @@ fun DetectionOverlayCanvas(
                     style = Stroke(width = strokeWidth),
                 )
             }
+
+            // Draw on-device face detection bounding boxes (Child / Adult estimate)
+            for (face in faces) {
+                val left = face.box.left * w
+                val top = face.box.top * h
+                val boxW = (face.box.right - face.box.left) * w
+                val boxH = (face.box.bottom - face.box.top) * h
+                val color = colorForFace(face)
+                drawRoundRect(
+                    color = color.copy(alpha = 0.12f),
+                    topLeft = Offset(left, top),
+                    size = Size(boxW, boxH),
+                    cornerRadius = CornerRadius(12f, 12f),
+                )
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(left, top),
+                    size = Size(boxW, boxH),
+                    cornerRadius = CornerRadius(12f, 12f),
+                    style = Stroke(width = 3.5f),
+                )
+            }
         }
 
         // Responsive label positioning driven by container size rather than hardcoded screen dims
@@ -402,14 +469,24 @@ fun DetectionOverlayCanvas(
         ) {
             val maxW = maxWidth
             val maxH = maxHeight
-            for (det in detections.take(6)) {
-                val color = signalPalette(det.signalState).color
-                val text = if (compactLabels) {
-                    "#${det.trackingId} ${det.signalState.code} ${(det.confidence * 100).toInt()}%"
-                } else {
-                    "#${det.trackingId} ${det.objectClass} • ${(det.confidence * 100).toInt()}%"
+            for (det in detections.take(12)) {
+                val color = colorFor(det)
+                val text = when {
+                    det.category == DetectionCategory.ROAD_SIGN -> {
+                        val name = YoloClassLabels.displayLabel(det.objectClass)
+                        if (compactLabels) "#${det.trackingId} $name"
+                        else "#${det.trackingId} $name ${(det.confidence * 100).toInt()}%"
+                    }
+                    det.category == DetectionCategory.VEHICLE || det.category == DetectionCategory.PEDESTRIAN -> {
+                        val name = YoloClassLabels.displayLabel(det.objectClass)
+                        val prox = if (showVehicleProximity && det.proximity != null) " • ${det.proximity.label}" else ""
+                        if (compactLabels) "#${det.trackingId} $name$prox"
+                        else "#${det.trackingId} $name ${(det.confidence * 100).toInt()}%$prox"
+                    }
+                    compactLabels -> "#${det.trackingId} ${det.signalState.code} ${(det.confidence * 100).toInt()}%"
+                    else -> "#${det.trackingId} ${det.objectClass} • ${(det.confidence * 100).toInt()}%"
                 }
-                val xDp = (maxW * det.box.left).coerceIn(4.dp, (maxW - 140.dp).coerceAtLeast(4.dp))
+                val xDp = (maxW * det.box.left).coerceIn(4.dp, (maxW - 148.dp).coerceAtLeast(4.dp))
                 val yDp = (maxH * det.box.top - 22.dp).coerceIn(4.dp, (maxH - 28.dp).coerceAtLeast(4.dp))
                 Surface(
                     shape = RoundedCornerShape(6.dp),
@@ -429,7 +506,178 @@ fun DetectionOverlayCanvas(
                     )
                 }
             }
+
+            for (face in faces.take(6)) {
+                val color = colorForFace(face)
+                val ageText = when (face.ageGroup) {
+                    AgeGroup.CHILD -> if (compactLabels) "CHILD (est.)" else "CHILD (est.) ~${face.estimatedAge.toInt()}y"
+                    AgeGroup.ADULT -> if (compactLabels) "ADULT (est.)" else "ADULT (est.) ~${face.estimatedAge.toInt()}y"
+                    AgeGroup.UNKNOWN -> "FACE"
+                }
+                val xDp = (maxW * face.box.left).coerceIn(4.dp, (maxW - 148.dp).coerceAtLeast(4.dp))
+                val yDp = (maxH * face.box.top - 22.dp).coerceIn(4.dp, (maxH - 28.dp).coerceAtLeast(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color.Black.copy(alpha = 0.82f),
+                    border = BorderStroke(1.dp, color),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = xDp, top = yDp),
+                ) {
+                    Text(
+                        text = ageText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = color,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
+    }
+}
+
+@Composable
+fun VehicleSummaryBadge(
+    vehicleCount: Int,
+    countsByClass: Map<String, Int>,
+    leadVehicleClose: Boolean,
+    showProximityWarning: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val accent = if (showProximityWarning && leadVehicleClose) SignalAmber else VehicleBlue
+    val container = if (showProximityWarning && leadVehicleClose) SignalAmberContainer else VehicleBlueContainer
+    val border = if (showProximityWarning && leadVehicleClose) SignalAmberBorder else VehicleBlueBorder
+    val breakdown = countsByClass.entries
+        .sortedByDescending { it.value }
+        .take(3)
+        .joinToString(" • ") { "${it.value} ${it.key}" }
+    val headline = when {
+        showProximityWarning && leadVehicleClose -> "VEHICLE CLOSE AHEAD ($vehicleCount)"
+        vehicleCount > 0 -> "$vehicleCount VEHICLES • $breakdown"
+        else -> "No vehicles in frame"
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = container.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, border),
+    ) {
+        Text(
+            text = headline,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+fun PedestrianSummaryBadge(
+    pedestrianCount: Int,
+    pedestrianCloseAhead: Boolean,
+    onnxModelLoaded: Boolean,
+    showProximityWarning: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val accent = if (showProximityWarning && pedestrianCloseAhead) SignalAmber else PedestrianAccent
+    val container = if (showProximityWarning && pedestrianCloseAhead) SignalAmberContainer else PedestrianContainer
+    val border = if (showProximityWarning && pedestrianCloseAhead) SignalAmberBorder else PedestrianBorder
+    val headline = when {
+        !onnxModelLoaded -> "Pedestrians: ONNX req."
+        showProximityWarning && pedestrianCloseAhead -> "PEDESTRIAN AHEAD ($pedestrianCount)"
+        pedestrianCount == 1 -> "1 PEDESTRIAN"
+        pedestrianCount > 1 -> "$pedestrianCount PEDESTRIANS"
+        else -> "No pedestrians"
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = container.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, border),
+    ) {
+        Text(
+            text = headline,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+fun RoadSignSummaryBadge(
+    roadSignCount: Int,
+    countsByClass: Map<String, Int>,
+    onnxModelLoaded: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val breakdown = countsByClass.entries
+        .sortedByDescending { it.value }
+        .take(2)
+        .joinToString(" • ") { "${it.value} ${it.key}" }
+    val headline = when {
+        !onnxModelLoaded -> "Road signs: ONNX req."
+        roadSignCount > 0 -> "$roadSignCount SIGN${if (roadSignCount > 1) "S" else ""} • $breakdown"
+        else -> "No road signs"
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = RoadSignContainer.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, RoadSignBorder),
+    ) {
+        Text(
+            text = headline,
+            style = MaterialTheme.typography.labelSmall,
+            color = RoadSignOrange,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+fun FaceSummaryBadge(
+    childCount: Int,
+    adultCount: Int,
+    totalFaces: Int,
+    modifier: Modifier = Modifier,
+) {
+    val accent = if (childCount > 0) FaceChildAccent else FaceAdultAccent
+    val container = if (childCount > 0) FaceChildContainer else FaceAdultContainer
+    val border = if (childCount > 0) FaceChildBorder else FaceAdultBorder
+    val headline = when {
+        totalFaces == 0 -> "No faces (on-device est.)"
+        childCount > 0 && adultCount > 0 -> "$childCount child • $adultCount adult (est.)"
+        childCount > 0 -> "$childCount child (est.)"
+        adultCount > 0 -> "$adultCount adult (est.)"
+        else -> "$totalFaces face${if (totalFaces > 1) "s" else ""} (est.)"
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = container.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, border),
+    ) {
+        Text(
+            text = headline,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

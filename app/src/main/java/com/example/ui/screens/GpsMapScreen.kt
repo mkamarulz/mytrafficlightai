@@ -9,6 +9,8 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,21 +29,29 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,12 +63,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.local.TrafficDetectionEntity
+import com.example.data.map.OfflineMapInfo
+import com.example.data.map.OfflineMapManager
 import com.example.domain.model.LocationSnapshot
 import com.example.domain.model.SignalState
 import com.example.ui.components.formatTimestamp
@@ -68,7 +81,9 @@ import com.example.ui.theme.HudSurfaceDark
 import com.example.ui.theme.HudSurfaceElevated
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalGreen
+import com.example.ui.theme.SignalRed
 import com.example.ui.theme.TelemetryCyan
+import org.osmdroid.tileprovider.MapTileProviderBasic
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
@@ -78,13 +93,22 @@ import org.osmdroid.views.overlay.Polygon
 
 /**
  * Interactive OpenStreetMap (OSMDroid) GPS Monitoring Map displaying recorded traffic signal pins,
- * live device position, GPS accuracy uncertainty circles, and a Night/Day tile filter.
- * Zero API key required.
+ * live device position, GPS accuracy uncertainty circles, Night/Day tile filter, and manual
+ * offline OpenStreetMap archive upload (`.mbtiles`, `.sqlite`, `.zip`, `.gemf`).
+ * Zero API key and zero broad storage permissions required.
  */
 @Composable
 fun GpsMapScreen(
     geotagged: List<TrafficDetectionEntity>,
     currentLocation: LocationSnapshot,
+    offlineMapInfo: OfflineMapInfo = OfflineMapInfo(),
+    useOfflineMap: Boolean = false,
+    offlineMapDownloadProgress: Float? = null,
+    offlineMapDownloadText: String = "",
+    onUploadOfflineMap: (Uri) -> Unit = {},
+    onAutoDownloadOfflineMap: () -> Unit = {},
+    onToggleOfflineMap: (Boolean) -> Unit = {},
+    onClearOfflineMap: () -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -93,12 +117,28 @@ fun GpsMapScreen(
     var selectedPin by remember { mutableStateOf<TrafficDetectionEntity?>(null) }
     var darkMapTiles by remember { mutableStateOf(true) }
     var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+    var appliedProviderKey by remember { mutableStateOf("") }
+    var offlineProviderError by remember { mutableStateOf<String?>(null) }
 
-    // Default reference center: Kuala Lumpur city center if no GPS fix yet
+    // Zero-permission Storage Access Framework picker for offline OpenStreetMap archives
+    val offlineMapPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            offlineProviderError = null
+            onUploadOfflineMap(uri)
+        }
+    }
+
+    val offlineActive = useOfflineMap && offlineMapInfo.isLoaded
+
+    // Default reference center: device GPS -> uploaded offline map center -> geotagged pin -> Kuala Lumpur
     val refLat = currentLocation.latitude
+        ?: offlineMapInfo.centerLat.takeIf { offlineActive }
         ?: geotagged.firstOrNull()?.latitude
         ?: 3.1390
     val refLon = currentLocation.longitude
+        ?: offlineMapInfo.centerLon.takeIf { offlineActive }
         ?: geotagged.firstOrNull()?.longitude
         ?: 101.6869
 
@@ -150,6 +190,62 @@ fun GpsMapScreen(
         }
     }
 
+    // Swap tile provider cleanly when switching between Online OSM and an uploaded Offline archive
+    LaunchedEffect(mapViewRef, offlineActive, offlineMapInfo.filePath, offlineMapInfo.sizeBytes) {
+        val map = mapViewRef ?: return@LaunchedEffect
+        val targetKey = if (offlineActive) "offline:${offlineMapInfo.filePath}:${offlineMapInfo.sizeBytes}" else "online"
+        if (appliedProviderKey == targetKey) return@LaunchedEffect
+
+        if (offlineActive) {
+            val pair = OfflineMapManager.createOfflineProviderAndSource(context, offlineMapInfo)
+            if (pair != null) {
+                val (provider, source) = pair
+                offlineProviderError = null
+                map.setUseDataConnection(false)
+                map.tileProvider = provider
+                map.setTileSource(source)
+                // MapView.setTileProvider creates a fresh TilesOverlay, so reapply dark mode filter
+                map.overlayManager.tilesOverlay.setColorFilter(if (darkMapTiles) darkFilter else null)
+                val minZ = offlineMapInfo.minZoom.toDouble().coerceAtLeast(1.0)
+                val maxZ = offlineMapInfo.maxZoom.toDouble().coerceAtLeast(minZ)
+                map.minZoomLevel = minZ
+                map.maxZoomLevel = maxZ
+                val clampedZoom = map.zoomLevelDouble.coerceIn(minZ, maxZ)
+                if (clampedZoom != map.zoomLevelDouble) {
+                    map.controller.setZoom(clampedZoom)
+                }
+                val centerLat = offlineMapInfo.centerLat
+                val centerLon = offlineMapInfo.centerLon
+                if (centerLat != null && centerLon != null && currentLocation.latitude == null) {
+                    val targetZoom = 14.0.coerceIn(minZ, maxZ)
+                    map.controller.animateTo(GeoPoint(centerLat, centerLon), targetZoom, 350L)
+                }
+                appliedProviderKey = targetKey
+            } else {
+                offlineProviderError = "Could not open offline archive — switched back to Online OpenStreetMap"
+                val onlineProvider = MapTileProviderBasic(context.applicationContext, TileSourceFactory.MAPNIK)
+                map.setUseDataConnection(true)
+                map.tileProvider = onlineProvider
+                map.setTileSource(TileSourceFactory.MAPNIK)
+                map.overlayManager.tilesOverlay.setColorFilter(if (darkMapTiles) darkFilter else null)
+                map.minZoomLevel = 4.0
+                map.maxZoomLevel = 20.0
+                appliedProviderKey = "online"
+                onToggleOfflineMap(false)
+            }
+        } else {
+            val onlineProvider = MapTileProviderBasic(context.applicationContext, TileSourceFactory.MAPNIK)
+            map.setUseDataConnection(true)
+            map.tileProvider = onlineProvider
+            map.setTileSource(TileSourceFactory.MAPNIK)
+            map.overlayManager.tilesOverlay.setColorFilter(if (darkMapTiles) darkFilter else null)
+            map.minZoomLevel = 4.0
+            map.maxZoomLevel = 20.0
+            appliedProviderKey = targetKey
+        }
+        map.invalidate()
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -173,13 +269,25 @@ fun GpsMapScreen(
                 Column {
                     Text("OpenStreetMap Monitor", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "${geotagged.size} signals • ${"%.4f".format(refLat)}, ${"%.4f".format(refLon)}",
+                        "${if (offlineActive) "OFFLINE" else "ONLINE"} • ${geotagged.size} signals • ${"%.4f".format(refLat)}, ${"%.4f".format(refLon)}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = TelemetryCyan,
+                        color = if (offlineActive) SignalGreen else TelemetryCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
             Row {
+                IconButton(
+                    onClick = { offlineMapPicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.testTag("map_upload_offline_icon_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.UploadFile,
+                        contentDescription = "Upload offline OpenStreetMap archive",
+                        tint = TelemetryCyan,
+                    )
+                }
                 IconButton(
                     onClick = { darkMapTiles = !darkMapTiles },
                     modifier = Modifier.testTag("map_theme_toggle_button"),
@@ -192,11 +300,151 @@ fun GpsMapScreen(
                 }
                 IconButton(
                     onClick = {
-                        mapViewRef?.controller?.animateTo(GeoPoint(refLat, refLon), 16.0, 400L)
+                        val targetZoom = if (offlineActive) {
+                            val minZ = offlineMapInfo.minZoom.toDouble().coerceAtLeast(1.0)
+                            val maxZ = offlineMapInfo.maxZoom.toDouble().coerceAtLeast(minZ)
+                            14.0.coerceIn(minZ, maxZ)
+                        } else {
+                            16.0
+                        }
+                        mapViewRef?.controller?.animateTo(GeoPoint(refLat, refLon), targetZoom, 400L)
                     },
                     modifier = Modifier.testTag("map_recenter_button"),
                 ) {
                     Icon(Icons.Rounded.MyLocation, contentDescription = "Recenter map", tint = TelemetryCyan)
+                }
+            }
+        }
+
+        // Offline OpenStreetMap Manual Upload Control Card
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = HudSurfaceElevated,
+            border = BorderStroke(
+                1.dp,
+                if (offlineActive) SignalGreen.copy(alpha = 0.65f) else HudBorderDark,
+            ),
+        ) {
+            val statusError = offlineProviderError ?: offlineMapInfo.error
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (offlineActive) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
+                        contentDescription = if (offlineActive) "Offline map active" else "Online map active",
+                        tint = if (offlineActive) SignalGreen else TelemetryCyan,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (offlineMapInfo.isLoaded) {
+                                "${offlineMapInfo.format} • ${offlineMapInfo.fileName}"
+                            } else {
+                                "Offline OSM Map"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = when {
+                                offlineMapDownloadProgress != null -> offlineMapDownloadText.ifBlank { "Caching local tiles..." }
+                                offlineMapInfo.isLoaded -> "${OfflineMapManager.formatFileSize(offlineMapInfo.sizeBytes)} • z${offlineMapInfo.minZoom}-${offlineMapInfo.maxZoom} • ${if (offlineActive) "Active (no data)" else "Standby (online)"}"
+                                !statusError.isNullOrBlank() -> offlineMapInfo.statusMessage.ifBlank { statusError }
+                                else -> "Auto-cache local area or upload .mbtiles/.sqlite/.zip"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (offlineMapDownloadProgress == null && !offlineMapInfo.isLoaded && !statusError.isNullOrBlank()) {
+                                SignalAmber
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (offlineMapInfo.isLoaded) {
+                        Switch(
+                            checked = offlineActive,
+                            onCheckedChange = { enabled ->
+                                if (enabled) offlineProviderError = null
+                                onToggleOfflineMap(enabled)
+                            },
+                            modifier = Modifier.testTag("map_offline_mode_switch"),
+                        )
+                        IconButton(
+                            onClick = {
+                                offlineProviderError = null
+                                onAutoDownloadOfflineMap()
+                            },
+                            enabled = offlineMapDownloadProgress == null,
+                            modifier = Modifier.testTag("map_auto_cache_refresh_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = "Refresh auto-cached offline OpenStreetMap tiles",
+                                tint = TelemetryCyan,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                offlineProviderError = null
+                                onClearOfflineMap()
+                            },
+                            modifier = Modifier.testTag("map_delete_offline_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Remove offline map archive",
+                                tint = SignalRed,
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                offlineProviderError = null
+                                onAutoDownloadOfflineMap()
+                            },
+                            enabled = offlineMapDownloadProgress == null,
+                            modifier = Modifier.testTag("map_auto_cache_button"),
+                        ) {
+                            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Auto")
+                        }
+                        OutlinedButton(
+                            onClick = { offlineMapPicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.testTag("map_upload_offline_button"),
+                        ) {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                if (offlineMapDownloadProgress != null) {
+                    LinearProgressIndicator(
+                        progress = { offlineMapDownloadProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .testTag("map_auto_cache_progress"),
+                    )
+                } else if (!statusError.isNullOrBlank()) {
+                    Text(
+                        text = statusError,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SignalAmber,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .testTag("map_offline_error_text"),
+                    )
                 }
             }
         }

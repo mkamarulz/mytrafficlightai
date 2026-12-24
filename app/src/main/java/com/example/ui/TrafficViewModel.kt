@@ -13,7 +13,12 @@ import com.example.ai.SignalTracker
 import com.example.data.local.ApplicationSettingsEntity
 import com.example.data.local.DetectionSessionEntity
 import com.example.data.local.TrafficDetectionEntity
+import com.example.data.map.OfflineMapInfo
+import com.example.data.map.OfflineMapManager
+import com.example.domain.model.AgeGroup
 import com.example.domain.model.AppLanguage
+import com.example.domain.model.DetectionCategory
+import com.example.domain.model.FaceDetectionResult
 import com.example.domain.model.InferenceMode
 import com.example.domain.model.IntelligenceFrameResult
 import com.example.domain.model.LocationSnapshot
@@ -58,6 +63,10 @@ data class LiveUiState(
         runtimeBackend = "Optical CPU",
     ),
     val modelInfo: LoadedModelInfo = LoadedModelInfo(),
+    val modelDownloadProgress: Float? = null,
+    val offlineMapInfo: OfflineMapInfo = OfflineMapInfo(),
+    val offlineMapDownloadProgress: Float? = null,
+    val offlineMapDownloadText: String = "",
     val statusBanner: String? = null,
     val videoTest: VideoTestState = VideoTestState(),
     val sessionDetectionsCount: Int = 0,
@@ -67,6 +76,7 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
     private val app = application as MyTrafficLightApp
     private val repository = app.repository
     private val yoloEngine = app.yoloEngine
+    private val faceAgeEngine = app.faceAgeEngine
     private val voiceController = app.voiceController
     private val gpsTracker = app.gpsTracker
     private val signalTracker = SignalTracker()
@@ -104,17 +114,83 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
     private var fpsAccum = 0.0
     private var latencyAccum = 0.0
     private var sampleCount = 0
+    private var processedFrameCounter = 0L
+    private var lastFaceResults: List<FaceDetectionResult> = emptyList()
     private var videoTestJob: Job? = null
+    private var offlineMapDownloadJob: Job? = null
 
     init {
         viewModelScope.launch {
             val saved = repository.getSettings()
             voiceController.setLanguage(AppLanguage.fromCode(saved.language))
-            if (saved.modelPath.isNotBlank()) {
-                val info = withContext(Dispatchers.IO) {
-                    yoloEngine.loadModel(saved.modelPath, saved.modelName, saved.useGpuAcceleration)
+            val loadedInfo = withContext(Dispatchers.IO) {
+                if (saved.modelPath.isNotBlank() && java.io.File(saved.modelPath).exists()) {
+                    val isBundled = saved.modelName.equals("yolo26n.onnx", ignoreCase = true)
+                    yoloEngine.loadModel(
+                        path = saved.modelPath,
+                        displayName = saved.modelName,
+                        useGpu = saved.useGpuAcceleration,
+                        sourceLabel = if (isBundled) "Bundled asset (auto-loaded)" else "Custom imported",
+                        isBundled = isBundled,
+                    )
+                } else {
+                    yoloEngine.loadBundledYolo26n(saved.useGpuAcceleration)
                 }
-                _liveState.update { it.copy(modelInfo = info) }
+            }
+            if (loadedInfo != null) {
+                _liveState.update { it.copy(modelInfo = loadedInfo) }
+                if (loadedInfo.isLoaded && saved.modelPath != loadedInfo.modelPath) {
+                    repository.saveSettings(
+                        saved.copy(modelPath = loadedInfo.modelPath, modelName = loadedInfo.modelName)
+                    )
+                }
+            }
+            if (saved.offlineMapPath.isNotBlank()) {
+                val mapInfo = withContext(Dispatchers.IO) {
+                    OfflineMapManager.inspectArchive(
+                        file = java.io.File(saved.offlineMapPath),
+                        displayName = saved.offlineMapName,
+                    )
+                }
+                if (!mapInfo.isLoaded) {
+                    // Delete stale or incompatible offline archive (e.g., legacy v1 key encoding)
+                    withContext(Dispatchers.IO) {
+                        OfflineMapManager.deleteArchive(saved.offlineMapPath)
+                    }
+                    val latest = repository.getSettings()
+                    repository.saveSettings(
+                        latest.copy(
+                            offlineMapPath = "",
+                            offlineMapName = "",
+                            offlineMapSizeBytes = 0L,
+                            useOfflineMap = false,
+                        )
+                    )
+                    _liveState.update { it.copy(offlineMapInfo = mapInfo) }
+                    if (saved.autoOfflineMapEnabled) {
+                        autoDownloadOfflineMap(silent = true)
+                    }
+                } else {
+                    _liveState.update { it.copy(offlineMapInfo = mapInfo) }
+                }
+            } else if (saved.autoOfflineMapEnabled) {
+                val bundledMap = withContext(Dispatchers.IO) {
+                    OfflineMapManager.loadBundledOfflineMapIfAvailable(app)
+                }
+                if (bundledMap != null && bundledMap.isLoaded) {
+                    val latest = repository.getSettings()
+                    repository.saveSettings(
+                        latest.copy(
+                            offlineMapPath = bundledMap.filePath,
+                            offlineMapName = bundledMap.fileName,
+                            offlineMapSizeBytes = bundledMap.sizeBytes,
+                            useOfflineMap = true,
+                        )
+                    )
+                    _liveState.update { it.copy(offlineMapInfo = bundledMap) }
+                } else {
+                    autoDownloadOfflineMap(silent = true)
+                }
             }
         }
     }
@@ -191,6 +267,9 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
             bitmap = bitmap,
             confidenceThreshold = currentSettings.confidenceThreshold,
             nmsIouThreshold = currentSettings.nmsIouThreshold,
+            includeVehicles = currentSettings.vehicleDetectionEnabled,
+            includePedestrians = currentSettings.pedestrianDetectionEnabled,
+            includeRoadSigns = currentSettings.roadSignDetectionEnabled,
         )
 
         val now = System.currentTimeMillis()
@@ -202,6 +281,19 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
             lastFpsWindowMs = now
         }
 
+        processedFrameCounter++
+        val faces = if (currentSettings.faceDetectionEnabled) {
+            if (processedFrameCounter == 1L || processedFrameCounter % 2L == 0L) {
+                lastFaceResults = faceAgeEngine.detectFaces(bitmap)
+            }
+            lastFaceResults
+        } else {
+            lastFaceResults = emptyList()
+            emptyList()
+        }
+        val childCount = faces.count { it.ageGroup == AgeGroup.CHILD }
+        val adultCount = faces.count { it.ageGroup == AgeGroup.ADULT }
+
         val frameResult = signalTracker.update(
             rawDetections = batch.detections,
             fps = currentFps,
@@ -209,6 +301,13 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
             inferenceMode = batch.mode,
             runtimeBackend = batch.backend,
             timestampMs = now,
+            vehicleDetectionEnabled = currentSettings.vehicleDetectionEnabled,
+            pedestrianDetectionEnabled = currentSettings.pedestrianDetectionEnabled,
+            roadSignDetectionEnabled = currentSettings.roadSignDetectionEnabled,
+        ).copy(
+            faces = faces,
+            childFaceCount = childCount,
+            adultFaceCount = adultCount,
         )
 
         fpsAccum += currentFps
@@ -218,7 +317,12 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
         _liveState.update { it.copy(lastFrame = frameResult) }
 
         if (_liveState.value.isMonitoring || _liveState.value.videoTest.isActive) {
-            if (frameResult.detections.isNotEmpty() || frameResult.isUncertainScene) {
+            val hasSignals = frameResult.detections.any {
+                it.category != DetectionCategory.VEHICLE &&
+                    it.category != DetectionCategory.PEDESTRIAN &&
+                    it.category != DetectionCategory.ROAD_SIGN
+            }
+            if (hasSignals || frameResult.isUncertainScene) {
                 voiceController.onSignalDetected(
                     state = frameResult.primaryState,
                     isUncertainScene = frameResult.isUncertainScene,
@@ -239,7 +343,11 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
         if (!stateChanged && !cooldownElapsed) return
 
         val primaryDet = result.detections.firstOrNull { it.isPrimary }
-            ?: result.detections.firstOrNull()
+            ?: result.detections.firstOrNull {
+                it.category != DetectionCategory.VEHICLE &&
+                    it.category != DetectionCategory.PEDESTRIAN &&
+                    it.category != DetectionCategory.ROAD_SIGN
+            }
             ?: return
 
         lastPersistedState = state
@@ -377,6 +485,43 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun loadDefaultYolo26n(forceRemoteDownload: Boolean = false) {
+        viewModelScope.launch {
+            val current = settings.value
+            val info = if (!forceRemoteDownload && yoloEngine.hasBundledYolo26n()) {
+                _liveState.update { it.copy(statusBanner = "Loading bundled yolo26n.onnx...") }
+                withContext(Dispatchers.IO) {
+                    yoloEngine.loadBundledYolo26n(current.useGpuAcceleration)
+                        ?: yoloEngine.downloadYolo26n(current.useGpuAcceleration) { progress ->
+                            _liveState.update { it.copy(modelDownloadProgress = progress) }
+                        }
+                }
+            } else {
+                _liveState.update {
+                    it.copy(
+                        modelDownloadProgress = 0f,
+                        statusBanner = "Downloading yolo26n.onnx...",
+                    )
+                }
+                withContext(Dispatchers.IO) {
+                    yoloEngine.downloadYolo26n(current.useGpuAcceleration) { progress ->
+                        _liveState.update { it.copy(modelDownloadProgress = progress) }
+                    }
+                }
+            }
+            if (info.isLoaded) {
+                repository.saveSettings(current.copy(modelPath = info.modelPath, modelName = info.modelName))
+            }
+            _liveState.update {
+                it.copy(
+                    modelInfo = info,
+                    modelDownloadProgress = null,
+                    statusBanner = info.statusMessage,
+                )
+            }
+        }
+    }
+
     fun clearOnnxModel() {
         viewModelScope.launch {
             yoloEngine.clearModel()
@@ -386,6 +531,148 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     modelInfo = yoloEngine.getModelInfo(),
                     statusBanner = "Reverted to optical fallback analyzer",
+                )
+            }
+        }
+    }
+
+    // ---- Offline OpenStreetMap Archive Upload ----
+
+    fun importOfflineMap(uri: Uri) {
+        viewModelScope.launch {
+            val displayName = queryDisplayName(uri) ?: "offline_osm.mbtiles"
+            _liveState.update { it.copy(statusBanner = "Importing offline map $displayName...") }
+            val info = withContext(Dispatchers.IO) {
+                OfflineMapManager.importFromUri(app, uri, displayName)
+            }
+            if (info.isLoaded) {
+                val current = settings.value
+                // Remove old archive if user replaced it with a different filename
+                if (current.offlineMapPath.isNotBlank() && current.offlineMapPath != info.filePath) {
+                    withContext(Dispatchers.IO) {
+                        OfflineMapManager.deleteArchive(current.offlineMapPath)
+                    }
+                }
+                repository.saveSettings(
+                    current.copy(
+                        offlineMapPath = info.filePath,
+                        offlineMapName = info.fileName,
+                        offlineMapSizeBytes = info.sizeBytes,
+                        useOfflineMap = true,
+                    )
+                )
+                _liveState.update {
+                    it.copy(
+                        offlineMapInfo = info,
+                        statusBanner = info.statusMessage,
+                    )
+                }
+            } else {
+                val banner = info.error?.let { "${info.statusMessage}: $it" } ?: info.statusMessage
+                _liveState.update { it.copy(statusBanner = banner) }
+            }
+        }
+    }
+
+    fun setOfflineMapEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            val info = _liveState.value.offlineMapInfo
+            if (enabled && !info.isLoaded) {
+                _liveState.update {
+                    it.copy(statusBanner = "Upload a .mbtiles, .sqlite, .zip, or .gemf map first")
+                }
+                return@launch
+            }
+            repository.saveSettings(settings.value.copy(useOfflineMap = enabled))
+            _liveState.update {
+                it.copy(
+                    statusBanner = if (enabled) "Switched to Offline OpenStreetMap (${info.fileName})"
+                    else "Switched to Online OpenStreetMap tiles"
+                )
+            }
+        }
+    }
+
+    fun autoDownloadOfflineMap(silent: Boolean = false) {
+        if (offlineMapDownloadJob?.isActive == true) return
+        val loc = gpsTracker.location.value
+        val hasLiveGps = loc.isAvailable && loc.latitude != null && loc.longitude != null
+        val centerLat = loc.latitude ?: OfflineMapManager.DEFAULT_KL_LAT
+        val centerLon = loc.longitude ?: OfflineMapManager.DEFAULT_KL_LON
+
+        offlineMapDownloadJob = viewModelScope.launch {
+            _liveState.update {
+                it.copy(
+                    offlineMapDownloadProgress = 0f,
+                    offlineMapDownloadText = "Preparing local OpenStreetMap cache...",
+                )
+            }
+            val info = withContext(Dispatchers.IO) {
+                OfflineMapManager.autoDownloadLocalOsmArchive(
+                    context = app,
+                    centerLat = centerLat,
+                    centerLon = centerLon,
+                    onProgress = { progress, label ->
+                        _liveState.update {
+                            it.copy(
+                                offlineMapDownloadProgress = progress,
+                                offlineMapDownloadText = label,
+                            )
+                        }
+                    },
+                )
+            }
+            if (info.isLoaded) {
+                val shouldActivateOffline = !silent || hasLiveGps
+                val current = repository.getSettings()
+                repository.saveSettings(
+                    current.copy(
+                        offlineMapPath = info.filePath,
+                        offlineMapName = info.fileName,
+                        offlineMapSizeBytes = info.sizeBytes,
+                        useOfflineMap = shouldActivateOffline,
+                    )
+                )
+                _liveState.update {
+                    it.copy(
+                        offlineMapInfo = info,
+                        offlineMapDownloadProgress = null,
+                        offlineMapDownloadText = "",
+                        statusBanner = if (silent) null else info.statusMessage,
+                    )
+                }
+            } else {
+                val errorBanner = info.error?.let { "${info.statusMessage}: $it" } ?: info.statusMessage
+                _liveState.update {
+                    it.copy(
+                        offlineMapInfo = if (it.offlineMapInfo.isLoaded) it.offlineMapInfo else info,
+                        offlineMapDownloadProgress = null,
+                        offlineMapDownloadText = "",
+                        statusBanner = if (silent) null else errorBanner,
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearOfflineMap() {
+        viewModelScope.launch {
+            val current = settings.value
+            withContext(Dispatchers.IO) {
+                OfflineMapManager.deleteArchive(current.offlineMapPath)
+            }
+            repository.saveSettings(
+                current.copy(
+                    offlineMapPath = "",
+                    offlineMapName = "",
+                    offlineMapSizeBytes = 0L,
+                    useOfflineMap = false,
+                )
+            )
+            _liveState.update {
+                it.copy(
+                    offlineMapInfo = OfflineMapInfo(),
+                    statusBanner = "Offline map removed — using Online OpenStreetMap",
                 )
             }
         }
@@ -461,6 +748,7 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         super.onCleared()
         stopVideoTest()
+        offlineMapDownloadJob?.cancel()
         gpsTracker.stop()
     }
 }

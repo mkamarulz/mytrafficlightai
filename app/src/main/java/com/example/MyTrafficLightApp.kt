@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import com.example.ai.FaceAgeEngine
 import com.example.ai.YoloOnnxEngine
 import com.example.audio.VoiceWarningController
 import com.example.data.local.AppDatabase
@@ -15,6 +16,8 @@ class MyTrafficLightApp : Application() {
     lateinit var repository: TrafficRepository
         private set
     lateinit var yoloEngine: YoloOnnxEngine
+        private set
+    lateinit var faceAgeEngine: FaceAgeEngine
         private set
     lateinit var voiceController: VoiceWarningController
         private set
@@ -36,6 +39,7 @@ class MyTrafficLightApp : Application() {
             settingsDao = database.applicationSettingsDao(),
         )
         yoloEngine = YoloOnnxEngine(this)
+        faceAgeEngine = FaceAgeEngine(this)
         voiceController = VoiceWarningController(this)
         gpsTracker = GpsLocationTracker(this)
     }
@@ -44,6 +48,7 @@ class MyTrafficLightApp : Application() {
         super.onTerminate()
         voiceController.release()
         yoloEngine.closeSession()
+        faceAgeEngine.close()
         gpsTracker.stop()
     }
 }

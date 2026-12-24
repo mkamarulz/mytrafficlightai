@@ -14,6 +14,8 @@ import com.example.domain.model.RawDetection
 import com.example.domain.model.YoloClassLabels
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.FloatBuffer
 import kotlin.math.roundToInt
 
@@ -24,14 +26,18 @@ data class LoadedModelInfo(
     val inputSize: Int = 640,
     val backend: String = "CPU (Optical Fallback)",
     val statusMessage: String = "No custom YOLO26 .onnx model loaded",
+    val isCoco80: Boolean = false,
+    val isBundledAsset: Boolean = false,
+    val isEndToEnd: Boolean = false,
+    val sourceLabel: String = "",
     val error: String? = null,
 )
 
 /**
- * Manages real ONNX Runtime Mobile inference for imported YOLO26 models.
- * Handles letterboxing, NCHW Float32 normalization, optional NNAPI/GPU delegate with
- * graceful CPU fallback, and automatic fallback to [OpticalFallbackAnalyzer] when
- * no `.onnx` model has been imported yet.
+ * Manages real ONNX Runtime Mobile inference for bundled `yolo26n.onnx` and user-imported YOLO26 models.
+ * Handles letterboxing, NCHW Float32 normalization, ONNX metadata inspection, optional NNAPI/GPU
+ * delegate with graceful CPU fallback, automatic extraction of `assets/yolo26n.onnx`, and
+ * automatic fallback to [OpticalFallbackAnalyzer] when no `.onnx` model is active.
  */
 class YoloOnnxEngine(private val context: Context) {
 
@@ -48,6 +54,159 @@ class YoloOnnxEngine(private val context: Context) {
     fun getModelInfo(): LoadedModelInfo = modelInfo
 
     fun isOnnxModelLoaded(): Boolean = ortSession != null
+
+    /**
+     * Checks if `assets/yolo26n.onnx` is bundled in the APK.
+     */
+    fun hasBundledYolo26n(): Boolean {
+        return try {
+            context.assets.open(BUNDLED_MODEL_ASSET).use { true }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Automatically extracts `assets/yolo26n.onnx` into internal storage if missing or updated,
+     * and loads it immediately into ONNX Runtime Mobile with zero network dependency.
+     */
+    fun loadBundledYolo26n(useGpu: Boolean): LoadedModelInfo? {
+        return try {
+            val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
+            val targetFile = File(modelsDir, BUNDLED_MODEL_NAME)
+            val assetSize = try {
+                context.assets.openFd(BUNDLED_MODEL_ASSET).use { it.length }
+            } catch (_: Exception) {
+                -1L
+            }
+
+            if (!targetFile.exists() || targetFile.length() == 0L || (assetSize > 0L && targetFile.length() != assetSize)) {
+                val tempFile = File(modelsDir, "extracting_$BUNDLED_MODEL_NAME")
+                context.assets.open(BUNDLED_MODEL_ASSET).use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                }
+                if (targetFile.exists()) targetFile.delete()
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+            }
+
+            loadModel(
+                path = targetFile.absolutePath,
+                displayName = BUNDLED_MODEL_NAME,
+                useGpu = useGpu,
+                sourceLabel = "Bundled asset (auto-loaded)",
+                isBundled = true,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Downloads the verified pretrained `yolo26n.onnx` model over HTTPS into internal storage,
+     * validates it with ONNX Runtime Mobile, and activates it automatically.
+     */
+    fun downloadYolo26n(
+        useGpu: Boolean,
+        urlString: String = DEFAULT_YOLO26N_URL,
+        onProgress: (Float) -> Unit = {},
+    ): LoadedModelInfo {
+        if (!urlString.startsWith("https://", ignoreCase = true)) {
+            return LoadedModelInfo(
+                isLoaded = false,
+                statusMessage = "Rejected non-HTTPS model URL",
+                error = "Only HTTPS URLs are allowed for model downloads.",
+            )
+        }
+
+        val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
+        val tempFile = File(modelsDir, "downloading_$BUNDLED_MODEL_NAME")
+        val targetFile = File(modelsDir, BUNDLED_MODEL_NAME)
+
+        return try {
+            var currentUrl = URL(urlString)
+            var conn: HttpURLConnection? = null
+            var redirects = 0
+            while (redirects < 5) {
+                val candidate = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    instanceFollowRedirects = true
+                }
+                val code = candidate.responseCode
+                if (code in 301..308) {
+                    val loc = candidate.getHeaderField("Location")
+                        ?: throw IllegalStateException("Redirect missing Location header")
+                    candidate.disconnect()
+                    if (!loc.startsWith("https://", ignoreCase = true)) {
+                        throw IllegalStateException("Redirect target must use HTTPS")
+                    }
+                    currentUrl = URL(loc)
+                    redirects++
+                    continue
+                }
+                conn = candidate
+                break
+            }
+            val activeConn = conn ?: throw IllegalStateException("Too many redirects")
+            if (activeConn.responseCode !in 200..299) {
+                val code = activeConn.responseCode
+                activeConn.disconnect()
+                throw IllegalStateException("HTTP $code downloading yolo26n.onnx")
+            }
+
+            val totalBytes = activeConn.contentLengthLong
+            if (totalBytes > MAX_DOWNLOAD_BYTES) {
+                activeConn.disconnect()
+                throw IllegalStateException("Model exceeds maximum allowed size")
+            }
+
+            activeConn.inputStream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        copied += read
+                        if (copied > MAX_DOWNLOAD_BYTES) {
+                            throw IllegalStateException("Downloaded file exceeded 60 MB limit")
+                        }
+                        output.write(buf, 0, read)
+                        if (totalBytes > 0L) {
+                            onProgress((copied.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                        }
+                    }
+                }
+            }
+            activeConn.disconnect()
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            loadModel(
+                path = targetFile.absolutePath,
+                displayName = BUNDLED_MODEL_NAME,
+                useGpu = useGpu,
+                sourceLabel = "Auto-downloaded (Hugging Face)",
+                isBundled = false,
+            )
+        } catch (e: Exception) {
+            tempFile.delete()
+            modelInfo = modelInfo.copy(
+                error = e.message ?: "Download failed",
+                statusMessage = "Could not download yolo26n.onnx — check connection",
+            )
+            modelInfo
+        }
+    }
 
     /**
      * Copies a user-selected `.onnx` model from a SAF Uri into internal app storage
@@ -71,7 +230,13 @@ class YoloOnnxEngine(private val context: Context) {
                 error = "InputStream returned null",
             )
 
-            loadModel(targetFile.absolutePath, safeName, useGpu)
+            loadModel(
+                path = targetFile.absolutePath,
+                displayName = safeName,
+                useGpu = useGpu,
+                sourceLabel = "Custom imported",
+                isBundled = false,
+            )
         } catch (e: Exception) {
             modelInfo = LoadedModelInfo(
                 isLoaded = false,
@@ -86,7 +251,13 @@ class YoloOnnxEngine(private val context: Context) {
      * Loads a local `.onnx` file into an ONNX Runtime session.
      * Attempts hardware acceleration (NNAPI) when enabled and falls back cleanly to CPU.
      */
-    fun loadModel(path: String, displayName: String, useGpu: Boolean): LoadedModelInfo {
+    fun loadModel(
+        path: String,
+        displayName: String,
+        useGpu: Boolean,
+        sourceLabel: String = "Local model",
+        isBundled: Boolean = false,
+    ): LoadedModelInfo {
         closeSession()
         if (path.isBlank() || !File(path).exists()) {
             activeBackend = "Optical CPU"
@@ -134,17 +305,33 @@ class YoloOnnxEngine(private val context: Context) {
                 DEFAULT_INPUT_SIZE
             }
 
+            val meta = try {
+                session.metadata.customMetadata
+            } catch (_: Exception) {
+                emptyMap()
+            }
+            val isCoco80 = YoloPostProcessor.isCoco80Metadata(meta["names"]) ||
+                displayName.contains("yolo26n", ignoreCase = true) && !displayName.contains("malaysia", ignoreCase = true)
+            val isEnd2End = meta["end2end"]?.equals("true", ignoreCase = true) == true
+
+            val resolvedName = displayName.ifBlank { File(path).name }
+            val modeTag = if (isCoco80) "COCO-80" else "Custom Malaysian"
+
             ortSession = session
             inputName = firstInput
             inputSize = shape.coerceIn(160, 1280)
             activeBackend = backendUsed
             modelInfo = LoadedModelInfo(
                 isLoaded = true,
-                modelName = displayName.ifBlank { File(path).name },
+                modelName = resolvedName,
                 modelPath = path,
                 inputSize = inputSize,
                 backend = backendUsed,
-                statusMessage = "YOLO26 ONNX model ready (${inputSize}x${inputSize})",
+                isCoco80 = isCoco80,
+                isBundledAsset = isBundled,
+                isEndToEnd = isEnd2End,
+                sourceLabel = sourceLabel,
+                statusMessage = "$resolvedName ready ($modeTag • ${inputSize}x${inputSize})",
             )
             modelInfo
         } catch (t: Throwable) {
@@ -184,6 +371,9 @@ class YoloOnnxEngine(private val context: Context) {
         bitmap: Bitmap,
         confidenceThreshold: Float,
         nmsIouThreshold: Float,
+        includeVehicles: Boolean = true,
+        includePedestrians: Boolean = true,
+        includeRoadSigns: Boolean = true,
     ): DetectionBatch {
         val start = SystemClock.elapsedRealtime()
         val session = ortSession
@@ -191,13 +381,21 @@ class YoloOnnxEngine(private val context: Context) {
         val env = ortEnv
 
         if (session == null || inName == null || env == null) {
-            val optical = OpticalFallbackAnalyzer.analyze(
+            val opticalSignals = OpticalFallbackAnalyzer.analyze(
                 bitmap = bitmap,
                 confidenceThreshold = confidenceThreshold,
             )
+            val opticalVehicles = if (includeVehicles) {
+                VehicleFallbackAnalyzer.analyze(
+                    bitmap = bitmap,
+                    confidenceThreshold = confidenceThreshold,
+                )
+            } else {
+                emptyList()
+            }
             val latency = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
             return DetectionBatch(
-                detections = optical,
+                detections = opticalSignals + opticalVehicles,
                 latencyMs = latency,
                 mode = InferenceMode.OPTICAL_HEURISTIC,
                 backend = "Optical CPU",
@@ -224,6 +422,10 @@ class YoloOnnxEngine(private val context: Context) {
                             letterbox = letterbox,
                             confidenceThreshold = confidenceThreshold,
                             nmsIouThreshold = nmsIouThreshold,
+                            includeVehicles = includeVehicles,
+                            includePedestrians = includePedestrians,
+                            includeRoadSigns = includeRoadSigns,
+                            preferCoco80Labels = modelInfo.isCoco80,
                         )
                     } else {
                         emptyList()
@@ -239,10 +441,15 @@ class YoloOnnxEngine(private val context: Context) {
             )
         } catch (_: Throwable) {
             // Fall back cleanly if runtime encounters an incompatible tensor layout
-            val optical = OpticalFallbackAnalyzer.analyze(bitmap, confidenceThreshold)
+            val opticalSignals = OpticalFallbackAnalyzer.analyze(bitmap, confidenceThreshold)
+            val opticalVehicles = if (includeVehicles) {
+                VehicleFallbackAnalyzer.analyze(bitmap, confidenceThreshold)
+            } else {
+                emptyList()
+            }
             val latency = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
             DetectionBatch(
-                detections = optical,
+                detections = opticalSignals + opticalVehicles,
                 latencyMs = latency,
                 mode = InferenceMode.OPTICAL_HEURISTIC,
                 backend = "Optical Fallback (ONNX err)",
@@ -302,5 +509,10 @@ class YoloOnnxEngine(private val context: Context) {
 
     companion object {
         const val DEFAULT_INPUT_SIZE = 640
+        const val BUNDLED_MODEL_ASSET = "yolo26n.onnx"
+        const val BUNDLED_MODEL_NAME = "yolo26n.onnx"
+        const val DEFAULT_YOLO26N_URL =
+            "https://huggingface.co/prithivMLmods/YOLO26-ONNX/resolve/main/yolo26n/yolo26n.onnx"
+        const val MAX_DOWNLOAD_BYTES = 60L * 1024L * 1024L
     }
 }

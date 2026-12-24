@@ -36,16 +36,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.DirectionsWalk
+import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Signpost
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -77,15 +83,27 @@ import com.example.domain.model.CameraResolutionPreset
 import com.example.domain.model.LocationSnapshot
 import com.example.ui.LiveUiState
 import com.example.ui.components.DetectionOverlayCanvas
+import com.example.ui.components.FaceSummaryBadge
+import com.example.ui.components.PedestrianSummaryBadge
 import com.example.ui.components.PrimarySignalBanner
+import com.example.ui.components.RoadSignSummaryBadge
 import com.example.ui.components.TelemetryMiniChip
+import com.example.ui.components.VehicleSummaryBadge
 import com.example.ui.components.WarningStrip
+import com.example.ui.theme.FaceChildAccent
+import com.example.ui.theme.FaceChildContainer
 import com.example.ui.theme.HudBorderDark
 import com.example.ui.theme.HudSurfaceDark
+import com.example.ui.theme.PedestrianAccent
+import com.example.ui.theme.PedestrianContainer
+import com.example.ui.theme.RoadSignContainer
+import com.example.ui.theme.RoadSignOrange
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.SignalRed
 import com.example.ui.theme.TelemetryCyan
+import com.example.ui.theme.VehicleBlue
+import com.example.ui.theme.VehicleBlueContainer
 import java.util.concurrent.Executors
 
 @Composable
@@ -99,6 +117,10 @@ fun LiveDetectionScreen(
     onToggleCameraFacing: () -> Unit,
     onToggleTorch: () -> Unit,
     onToggleVoice: () -> Unit,
+    onToggleVehicles: () -> Unit,
+    onTogglePedestrians: () -> Unit,
+    onToggleRoadSigns: () -> Unit = {},
+    onToggleFaces: () -> Unit = {},
     onPickVideoTest: (android.net.Uri) -> Unit,
     onStopVideoTest: () -> Unit,
     onLocationPermissionGranted: () -> Unit,
@@ -360,6 +382,8 @@ fun LiveDetectionScreen(
                 detections = frame.detections,
                 showLaneGuide = settings.showLaneGuide,
                 compactLabels = settings.compactOverlayLabels,
+                showVehicleProximity = settings.showVehicleProximity,
+                faces = if (settings.faceDetectionEnabled) frame.faces else emptyList(),
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -460,6 +484,57 @@ fun LiveDetectionScreen(
                         .padding(top = 48.dp, start = 12.dp, end = 12.dp),
                 )
             }
+
+            // Live Vehicle, Pedestrian, Road Sign & Face Age Badges
+            if (settings.vehicleDetectionEnabled || settings.pedestrianDetectionEnabled ||
+                settings.roadSignDetectionEnabled || settings.faceDetectionEnabled
+            ) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(
+                            start = 12.dp,
+                            end = 12.dp,
+                            bottom = if (liveState.videoTest.statusText.isNotBlank()) 56.dp else 12.dp,
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (settings.faceDetectionEnabled) {
+                        FaceSummaryBadge(
+                            childCount = frame.childFaceCount,
+                            adultCount = frame.adultFaceCount,
+                            totalFaces = frame.faces.size,
+                            modifier = Modifier.testTag("live_face_summary_badge"),
+                        )
+                    }
+                    if (settings.roadSignDetectionEnabled) {
+                        RoadSignSummaryBadge(
+                            roadSignCount = frame.roadSignCount,
+                            countsByClass = frame.roadSignCountsByClass,
+                            onnxModelLoaded = liveState.modelInfo.isLoaded,
+                            modifier = Modifier.testTag("live_road_sign_summary_badge"),
+                        )
+                    }
+                    if (settings.pedestrianDetectionEnabled) {
+                        PedestrianSummaryBadge(
+                            pedestrianCount = frame.pedestrianCount,
+                            pedestrianCloseAhead = frame.pedestrianCloseAhead,
+                            onnxModelLoaded = liveState.modelInfo.isLoaded,
+                            showProximityWarning = settings.showVehicleProximity,
+                            modifier = Modifier.testTag("live_pedestrian_summary_badge"),
+                        )
+                    }
+                    if (settings.vehicleDetectionEnabled) {
+                        VehicleSummaryBadge(
+                            vehicleCount = frame.vehicleCount,
+                            countsByClass = frame.vehicleCountsByClass,
+                            leadVehicleClose = frame.leadVehicleClose,
+                            showProximityWarning = settings.showVehicleProximity,
+                            modifier = Modifier.testTag("live_vehicle_summary_badge"),
+                        )
+                    }
+                }
+            }
         }
 
         // Bottom Cockpit Control Deck
@@ -483,6 +558,102 @@ fun LiveDetectionScreen(
                     uncertaintyReason = frame.uncertaintyReason,
                     language = language,
                 )
+
+                // 2x2 Detection quick toggles (keeps every touch target >= 48dp on compact phones)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = settings.vehicleDetectionEnabled,
+                            onClick = onToggleVehicles,
+                            label = { Text("Vehicles", maxLines = 1) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.DirectionsCar,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = VehicleBlueContainer,
+                                selectedLabelColor = VehicleBlue,
+                                selectedLeadingIconColor = VehicleBlue,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("live_vehicles_toggle_button"),
+                        )
+                        FilterChip(
+                            selected = settings.pedestrianDetectionEnabled,
+                            onClick = onTogglePedestrians,
+                            label = { Text("Pedestrians", maxLines = 1) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.DirectionsWalk,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = PedestrianContainer,
+                                selectedLabelColor = PedestrianAccent,
+                                selectedLeadingIconColor = PedestrianAccent,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("live_pedestrians_toggle_button"),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = settings.roadSignDetectionEnabled,
+                            onClick = onToggleRoadSigns,
+                            label = { Text("Road Signs", maxLines = 1) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Signpost,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = RoadSignContainer,
+                                selectedLabelColor = RoadSignOrange,
+                                selectedLeadingIconColor = RoadSignOrange,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("live_road_signs_toggle_button"),
+                        )
+                        FilterChip(
+                            selected = settings.faceDetectionEnabled,
+                            onClick = onToggleFaces,
+                            label = { Text("Faces (Age)", maxLines = 1) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Face,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = FaceChildContainer,
+                                selectedLabelColor = FaceChildAccent,
+                                selectedLeadingIconColor = FaceChildAccent,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("live_faces_toggle_button"),
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

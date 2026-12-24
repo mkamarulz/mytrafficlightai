@@ -1,21 +1,23 @@
 package com.example.ai
 
+import com.example.domain.model.DetectionCategory
 import com.example.domain.model.InferenceMode
 import com.example.domain.model.IntelligenceFrameResult
 import com.example.domain.model.NormalizedRect
 import com.example.domain.model.RawDetection
 import com.example.domain.model.SignalState
 import com.example.domain.model.TrackedDetection
+import com.example.domain.model.VehicleProximity
 import com.example.domain.model.YoloClassLabels
 
 /**
- * Multi-frame temporal tracker and Traffic Light Intelligence Engine.
+ * Multi-frame temporal tracker and Traffic Light + Vehicle Intelligence Engine.
  *
  * Key safety design choices:
- * - Assigns persistent tracking IDs across frames using IoU matching.
+ * - Assigns persistent tracking IDs across frames using category-aware IoU matching.
  * - Uses majority voting over a rolling state buffer to prevent flickering from glare or blur.
- * - Rejects conflicting multi-signal intersections rather than blindly picking the biggest box.
- * - Emits explicit uncertainty flags when confidence or signal stability is insufficient.
+ * - Strictly isolates vehicle and pedestrian detections from traffic light state voting and uncertainty alerts.
+ * - Computes visual relative proximity (CLOSE / MID / FAR) for vehicles and pedestrians ahead without claiming radar precision.
  */
 class SignalTracker(
     private val iouMatchThreshold: Float = 0.25f,
@@ -26,6 +28,7 @@ class SignalTracker(
     private data class TrackState(
         val id: Int,
         var objectClass: String,
+        var category: DetectionCategory,
         var lastBox: NormalizedRect,
         var lastConfidence: Float,
         var lastTimestampMs: Long,
@@ -49,13 +52,25 @@ class SignalTracker(
         inferenceMode: InferenceMode,
         runtimeBackend: String,
         timestampMs: Long = System.currentTimeMillis(),
+        vehicleDetectionEnabled: Boolean = true,
+        pedestrianDetectionEnabled: Boolean = true,
+        roadSignDetectionEnabled: Boolean = true,
     ): IntelligenceFrameResult {
+        val filteredInput = rawDetections.filter { raw ->
+            when (raw.category) {
+                DetectionCategory.VEHICLE -> vehicleDetectionEnabled
+                DetectionCategory.PEDESTRIAN -> pedestrianDetectionEnabled
+                DetectionCategory.ROAD_SIGN -> roadSignDetectionEnabled
+                else -> true
+            }
+        }
         val matchedTrackIds = mutableSetOf<Int>()
 
-        // Match raw detections to existing tracks by highest IoU
-        for (raw in rawDetections) {
+        // Match raw detections to existing tracks in the same high-level bucket (signal / vehicle / pedestrian)
+        for (raw in filteredInput) {
+            val rawBucket = trackBucket(raw.category)
             val bestTrack = tracks
-                .filter { it.id !in matchedTrackIds }
+                .filter { it.id !in matchedTrackIds && trackBucket(it.category) == rawBucket }
                 .maxByOrNull { it.lastBox.iou(raw.box) }
 
             val bestIou = bestTrack?.lastBox?.iou(raw.box) ?: 0f
@@ -63,6 +78,7 @@ class SignalTracker(
                 matchedTrackIds.add(bestTrack.id)
                 bestTrack.lastBox = smoothBox(bestTrack.lastBox, raw.box)
                 bestTrack.objectClass = raw.objectClass
+                bestTrack.category = raw.category
                 bestTrack.lastConfidence = (bestTrack.lastConfidence * 0.35f) + (raw.confidence * 0.65f)
                 bestTrack.lastTimestampMs = timestampMs
                 bestTrack.missedFrames = 0
@@ -72,6 +88,7 @@ class SignalTracker(
                 val created = TrackState(
                     id = nextTrackId++,
                     objectClass = raw.objectClass,
+                    category = raw.category,
                     lastBox = raw.box,
                     lastConfidence = raw.confidence,
                     lastTimestampMs = timestampMs,
@@ -82,10 +99,22 @@ class SignalTracker(
             }
         }
 
-        // Age unmatched tracks
+        // Age unmatched tracks (also drop vehicle/pedestrian tracks immediately if disabled)
         val iterator = tracks.iterator()
         while (iterator.hasNext()) {
             val track = iterator.next()
+            if (!vehicleDetectionEnabled && track.category == DetectionCategory.VEHICLE) {
+                iterator.remove()
+                continue
+            }
+            if (!pedestrianDetectionEnabled && track.category == DetectionCategory.PEDESTRIAN) {
+                iterator.remove()
+                continue
+            }
+            if (!roadSignDetectionEnabled && track.category == DetectionCategory.ROAD_SIGN) {
+                iterator.remove()
+                continue
+            }
             if (track.id !in matchedTrackIds) {
                 track.missedFrames += 1
                 if (track.missedFrames > maxMissedFrames) {
@@ -94,12 +123,31 @@ class SignalTracker(
             }
         }
 
-        // Convert active tracks into output objects
+        // Convert active tracks into output objects with proximity metadata for vehicles & pedestrians
         val trackedList = tracks
             .filter { it.missedFrames <= 1 }
             .map { track ->
-                val (votedState, stability) = majorityVote(track.stateHistory)
+                val isVehicle = track.category == DetectionCategory.VEHICLE
+                val isPedestrian = track.category == DetectionCategory.PEDESTRIAN
+                val isRoadSign = track.category == DetectionCategory.ROAD_SIGN
+                val isNonSignal = isVehicle || isPedestrian || isRoadSign
+                val (votedState, stability) = if (isNonSignal) {
+                    SignalState.UNKNOWN to 1f
+                } else {
+                    majorityVote(track.stateHistory)
+                }
                 val rawState = track.stateHistory.lastOrNull() ?: SignalState.UNKNOWN
+                val proximity = when {
+                    isVehicle -> estimateRelativeProximity(track.lastBox)
+                    isPedestrian -> estimatePedestrianProximity(track.lastBox)
+                    else -> null
+                }
+                val inPath = when {
+                    isVehicle -> track.lastBox.centerX in 0.28f..0.72f && track.lastBox.bottom >= 0.45f
+                    isPedestrian -> track.lastBox.centerX in 0.20f..0.80f && track.lastBox.bottom >= 0.48f
+                    else -> false
+                }
+
                 TrackedDetection(
                     trackingId = track.id,
                     objectClass = track.objectClass,
@@ -111,6 +159,9 @@ class SignalTracker(
                     box = track.lastBox,
                     timestampMs = track.lastTimestampMs,
                     isPrimary = false,
+                    category = track.category,
+                    proximity = proximity,
+                    isInPath = inPath,
                 )
             }
 
@@ -132,18 +183,32 @@ class SignalTracker(
         runtimeBackend: String,
         timestampMs: Long,
     ): IntelligenceFrameResult {
-        // Filter out pedestrian signals and poles when choosing the driver's controlling signal
-        val vehicleSignals = tracked.filter {
+        val signalTracks = tracked.filter {
+            it.category != DetectionCategory.VEHICLE &&
+                it.category != DetectionCategory.PEDESTRIAN &&
+                it.category != DetectionCategory.ROAD_SIGN
+        }
+        val vehicleTracks = tracked.filter { it.category == DetectionCategory.VEHICLE }
+        val pedestrianTracks = tracked.filter { it.category == DetectionCategory.PEDESTRIAN }
+        val roadSignTracks = tracked.filter { it.category == DetectionCategory.ROAD_SIGN }
+
+        val countsByClass = vehicleTracks.groupingBy { YoloClassLabels.displayLabel(it.objectClass) }.eachCount()
+        val roadSignCountsByClass = roadSignTracks.groupingBy { YoloClassLabels.displayLabel(it.objectClass) }.eachCount()
+        val leadVehicleClose = vehicleTracks.any { it.isInPath && it.proximity == VehicleProximity.CLOSE }
+        val pedestrianCloseAhead = pedestrianTracks.any { it.isInPath && it.proximity == VehicleProximity.CLOSE }
+
+        // Filter out pedestrian signals, infrastructure, vehicles, pedestrians, and road signs when choosing controlling signal
+        val vehicleControllingSignals = signalTracks.filter {
             YoloClassLabels.isVehicleControllingSignal(it.objectClass) &&
                 it.signalState != SignalState.UNKNOWN
         }
 
-        if (vehicleSignals.isEmpty()) {
-            val housingOnly = tracked.isNotEmpty()
+        if (vehicleControllingSignals.isEmpty()) {
+            val housingOnly = signalTracks.isNotEmpty()
             return IntelligenceFrameResult(
                 detections = tracked,
                 primaryState = SignalState.UNKNOWN,
-                primaryConfidence = tracked.maxOfOrNull { it.confidence } ?: 0f,
+                primaryConfidence = signalTracks.maxOfOrNull { it.confidence } ?: 0f,
                 primaryStability = 0f,
                 primaryTrackingId = null,
                 isUncertainScene = housingOnly,
@@ -153,13 +218,20 @@ class SignalTracker(
                 inferenceMode = inferenceMode,
                 runtimeBackend = runtimeBackend,
                 timestampMs = timestampMs,
+                vehicleCount = vehicleTracks.size,
+                vehicleCountsByClass = countsByClass,
+                leadVehicleClose = leadVehicleClose,
+                pedestrianCount = pedestrianTracks.size,
+                pedestrianCloseAhead = pedestrianCloseAhead,
+                roadSignCount = roadSignTracks.size,
+                roadSignCountsByClass = roadSignCountsByClass,
             )
         }
 
         // Score relevance using horizontal center proximity (lane context), upper ROI position,
         // temporal history stability, and confidence — intentionally NOT box size alone!
-        val scored = vehicleSignals.map { det ->
-            val centerOffset = kotlin.math.abs(det.box.centerX - 0.5f) // 0 is center ahead
+        val scored = vehicleControllingSignals.map { det ->
+            val centerOffset = kotlin.math.abs(det.box.centerX - 0.5f)
             val laneScore = (1f - (centerOffset * 2f)).coerceIn(0f, 1f)
             val verticalScore = if (det.box.centerY in 0.08f..0.68f) 1f else 0.45f
             val persistenceScore = (det.frameHits / 5f).coerceIn(0.2f, 1f)
@@ -173,12 +245,11 @@ class SignalTracker(
         }.sortedByDescending { it.second }
 
         val best = scored.first().first
-        val distinctStates = vehicleSignals
+        val distinctStates = vehicleControllingSignals
             .filter { it.box.centerY in 0.05f..0.70f && it.confidence >= 0.45f }
             .map { it.signalState }
             .toSet()
 
-        // If two similarly strong signals disagree (e.g., side-lane arrow vs main lane), flag uncertainty
         val hasStrongConflict = if (distinctStates.size >= 2 && scored.size >= 2) {
             val topScore = scored[0].second
             val runnerUpScore = scored[1].second
@@ -213,7 +284,43 @@ class SignalTracker(
             inferenceMode = inferenceMode,
             runtimeBackend = runtimeBackend,
             timestampMs = timestampMs,
+            vehicleCount = vehicleTracks.size,
+            vehicleCountsByClass = countsByClass,
+            leadVehicleClose = leadVehicleClose,
+            pedestrianCount = pedestrianTracks.size,
+            pedestrianCloseAhead = pedestrianCloseAhead,
+            roadSignCount = roadSignTracks.size,
+            roadSignCountsByClass = roadSignCountsByClass,
         )
+    }
+
+    /**
+     * Heuristic visual proximity from normalized bounding-box footprint in a forward dashcam frame.
+     */
+    fun estimateRelativeProximity(box: NormalizedRect): VehicleProximity {
+        return when {
+            box.height >= 0.24f || (box.bottom >= 0.80f && box.width >= 0.22f) -> VehicleProximity.CLOSE
+            box.height >= 0.12f || box.width >= 0.14f -> VehicleProximity.MEDIUM
+            else -> VehicleProximity.FAR
+        }
+    }
+
+    /**
+     * Heuristic visual proximity for upright pedestrian bounding boxes (taller aspect ratio).
+     */
+    fun estimatePedestrianProximity(box: NormalizedRect): VehicleProximity {
+        return when {
+            box.height >= 0.26f || (box.bottom >= 0.82f && box.width >= 0.14f) -> VehicleProximity.CLOSE
+            box.height >= 0.14f || box.bottom >= 0.68f -> VehicleProximity.MEDIUM
+            else -> VehicleProximity.FAR
+        }
+    }
+
+    private fun trackBucket(category: DetectionCategory): Int = when (category) {
+        DetectionCategory.VEHICLE -> 1
+        DetectionCategory.PEDESTRIAN -> 2
+        DetectionCategory.ROAD_SIGN -> 3
+        else -> 0
     }
 
     private fun pushState(queue: ArrayDeque<SignalState>, state: SignalState) {

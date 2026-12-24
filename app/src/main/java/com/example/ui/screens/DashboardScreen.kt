@@ -25,6 +25,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.DirectionsWalk
+import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GpsOff
 import androidx.compose.material.icons.rounded.History
@@ -33,6 +36,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Signpost
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.VoiceOverOff
@@ -72,13 +76,17 @@ import com.example.ui.components.StatusPill
 import com.example.ui.components.TelemetryMiniChip
 import com.example.ui.components.formatTimestamp
 import com.example.ui.components.signalPalette
+import com.example.ui.theme.FaceChildAccent
 import com.example.ui.theme.HudBorderDark
 import com.example.ui.theme.HudSurfaceDark
 import com.example.ui.theme.HudSurfaceElevated
+import com.example.ui.theme.PedestrianAccent
+import com.example.ui.theme.RoadSignOrange
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.SignalRed
 import com.example.ui.theme.TelemetryCyan
+import com.example.ui.theme.VehicleBlue
 
 @Composable
 fun DashboardScreen(
@@ -200,7 +208,11 @@ fun DashboardScreen(
                                 tint = if (liveState.isMonitoring) SignalGreen else SignalAmber,
                             )
                             TelemetryMiniChip(
-                                label = if (liveState.modelInfo.isLoaded) "YOLO26 ONNX" else "OPTICAL FALLBACK",
+                                label = when {
+                                    liveState.modelInfo.isLoaded && liveState.modelInfo.isCoco80 -> "YOLO26N • COCO-80"
+                                    liveState.modelInfo.isLoaded -> "YOLO26 ONNX"
+                                    else -> "OPTICAL FALLBACK"
+                                },
                                 tint = TelemetryCyan,
                             )
                         }
@@ -363,6 +375,69 @@ fun DashboardScreen(
                             value = "${"%.1f".format(frame.fps)} fps • ${frame.latencyMs}ms",
                             accent = TelemetryCyan,
                             icon = Icons.Rounded.Memory,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val vehValue = when {
+                            !settings.vehicleDetectionEnabled -> "Off"
+                            frame.leadVehicleClose && settings.showVehicleProximity -> "${frame.vehicleCount} (Close ahead)"
+                            frame.vehicleCount > 0 -> "${frame.vehicleCount} detected"
+                            liveState.modelInfo.isLoaded -> "Active (YOLO26)"
+                            else -> "Rear-lamp fallback"
+                        }
+                        StatusPill(
+                            label = "VEHICLES",
+                            value = vehValue,
+                            accent = if (frame.leadVehicleClose && settings.showVehicleProximity) SignalAmber else VehicleBlue,
+                            icon = Icons.Rounded.DirectionsCar,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val pedValue = when {
+                            !settings.pedestrianDetectionEnabled -> "Off"
+                            !liveState.modelInfo.isLoaded -> "ONNX required"
+                            frame.pedestrianCloseAhead && settings.showVehicleProximity -> "${frame.pedestrianCount} (Ahead!)"
+                            frame.pedestrianCount > 0 -> "${frame.pedestrianCount} detected"
+                            else -> "Active (YOLO26)"
+                        }
+                        StatusPill(
+                            label = "PEDESTRIANS",
+                            value = pedValue,
+                            accent = if (frame.pedestrianCloseAhead && settings.showVehicleProximity) SignalAmber else PedestrianAccent,
+                            icon = Icons.Rounded.DirectionsWalk,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val signValue = when {
+                            !settings.roadSignDetectionEnabled -> "Off"
+                            !liveState.modelInfo.isLoaded -> "ONNX required"
+                            frame.roadSignCount > 0 -> "${frame.roadSignCount} detected"
+                            else -> "Active (stop/signs)"
+                        }
+                        StatusPill(
+                            label = "ROAD SIGNS",
+                            value = signValue,
+                            accent = RoadSignOrange,
+                            icon = Icons.Rounded.Signpost,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val faceValue = when {
+                            !settings.faceDetectionEnabled -> "Off"
+                            frame.faces.isNotEmpty() -> "${frame.childFaceCount}C / ${frame.adultFaceCount}A (est.)"
+                            else -> "On-device ready"
+                        }
+                        StatusPill(
+                            label = "FACES (AGE)",
+                            value = faceValue,
+                            accent = FaceChildAccent,
+                            icon = Icons.Rounded.Face,
                             modifier = Modifier.weight(1f),
                         )
                     }

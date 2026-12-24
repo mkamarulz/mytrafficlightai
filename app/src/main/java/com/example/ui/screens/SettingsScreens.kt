@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -36,6 +37,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -52,6 +54,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.ai.LoadedModelInfo
 import com.example.data.local.ApplicationSettingsEntity
+import com.example.data.map.OfflineMapInfo
 import com.example.domain.i18n.AppStrings
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.CameraResolutionPreset
@@ -70,7 +73,9 @@ import com.example.ui.theme.TelemetryCyan
 fun SettingsHubScreen(
     settings: ApplicationSettingsEntity,
     modelInfo: LoadedModelInfo,
+    offlineMapInfo: OfflineMapInfo = OfflineMapInfo(),
     onOpenModelConfig: () -> Unit,
+    onOpenOfflineMap: () -> Unit = {},
     onOpenCameraSettings: () -> Unit,
     onOpenVoiceSettings: () -> Unit,
     onOpenLanguageSettings: () -> Unit,
@@ -110,6 +115,20 @@ fun SettingsHubScreen(
                     accent = TelemetryCyan,
                     onClick = onOpenModelConfig,
                     tag = "settings_model_row",
+                )
+            }
+            item {
+                SettingsMenuRow(
+                    title = "Offline OpenStreetMap",
+                    subtitle = when {
+                        offlineMapInfo.isLoaded && settings.useOfflineMap -> "Offline active • ${offlineMapInfo.fileName}"
+                        offlineMapInfo.isLoaded -> "Uploaded (${offlineMapInfo.fileName}) • Online active"
+                        else -> "Upload .mbtiles, .sqlite, .zip or .gemf archive"
+                    },
+                    icon = Icons.Rounded.Map,
+                    accent = if (offlineMapInfo.isLoaded && settings.useOfflineMap) SignalGreen else TelemetryCyan,
+                    onClick = onOpenOfflineMap,
+                    tag = "settings_offline_map_row",
                 )
             }
             item {
@@ -233,7 +252,9 @@ private fun SubScreenHeader(title: String, subtitle: String, onBack: () -> Unit)
 fun ModelConfigScreen(
     settings: ApplicationSettingsEntity,
     modelInfo: LoadedModelInfo,
+    downloadProgress: Float? = null,
     onImportOnnx: (android.net.Uri) -> Unit,
+    onLoadDefaultYolo26n: () -> Unit = {},
     onClearModel: () -> Unit,
     onUpdateSettings: ((ApplicationSettingsEntity) -> ApplicationSettingsEntity) -> Unit,
     onBack: () -> Unit,
@@ -265,16 +286,31 @@ fun ModelConfigScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            if (modelInfo.isLoaded) "Active Model: ${modelInfo.modelName}" else "No Custom YOLO26 Model Loaded",
+                            if (modelInfo.isLoaded) "Active Model: ${modelInfo.modelName}" else "No YOLO26 Model Loaded",
                             style = MaterialTheme.typography.titleMedium,
                             color = if (modelInfo.isLoaded) SignalGreen else SignalAmber,
                         )
                         Text(modelInfo.statusMessage, style = MaterialTheme.typography.bodyMedium)
+                        val sourcePart = if (modelInfo.sourceLabel.isNotBlank()) "  •  ${modelInfo.sourceLabel}" else ""
+                        val headPart = if (modelInfo.isEndToEnd) "  •  NMS-free E2E" else ""
                         Text(
-                            "Runtime Backend: ${modelInfo.backend}  •  Input: ${modelInfo.inputSize}x${modelInfo.inputSize} NCHW",
+                            "Backend: ${modelInfo.backend}  •  ${modelInfo.inputSize}x${modelInfo.inputSize}$headPart$sourcePart",
                             style = MaterialTheme.typography.labelSmall,
                             color = TelemetryCyan,
                         )
+                        if (modelInfo.isLoaded && modelInfo.isCoco80) {
+                            Text(
+                                "Note: Pretrained yolo26n.onnx (COCO-80) detects cars, motorcycles, buses, trucks, bicycles, pedestrians & traffic light housings. Import a fine-tuned 21-class Malaysian .onnx model for red/amber/green lamp states.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SignalAmber,
+                            )
+                        }
+                        if (downloadProgress != null) {
+                            LinearProgressIndicator(
+                                progress = { downloadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().testTag("model_download_progress"),
+                            )
+                        }
                         if (modelInfo.error != null) {
                             Text("Error: ${modelInfo.error}", style = MaterialTheme.typography.labelSmall, color = SignalRed)
                         }
@@ -285,7 +321,7 @@ fun ModelConfigScreen(
                             ) {
                                 Icon(Icons.Rounded.UploadFile, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Import .onnx Model")
+                                Text("Import .onnx")
                             }
                             if (modelInfo.isLoaded) {
                                 OutlinedButton(
@@ -294,6 +330,15 @@ fun ModelConfigScreen(
                                 ) {
                                     Text("Unload")
                                 }
+                            }
+                        }
+                        if (!modelInfo.isLoaded || !modelInfo.isBundledAsset) {
+                            OutlinedButton(
+                                onClick = onLoadDefaultYolo26n,
+                                enabled = downloadProgress == null,
+                                modifier = Modifier.fillMaxWidth().testTag("load_default_yolo26n_button"),
+                            ) {
+                                Text("Auto-Load Bundled yolo26n.onnx")
                             }
                         }
                     }
@@ -337,6 +382,54 @@ fun ModelConfigScreen(
                 )
             }
             item {
+                SettingToggleCard(
+                    title = "Vehicle Detection",
+                    subtitle = "Detects car, motorcycle, bus, truck, van, lorry, bicycle & ambulance (COCO-80 or 20/21-class ONNX; rear-lamp fallback otherwise)",
+                    checked = settings.vehicleDetectionEnabled,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(vehicleDetectionEnabled = checked) } },
+                )
+            }
+            item {
+                SettingToggleCard(
+                    title = "Pedestrian Detection",
+                    subtitle = "Detects pedestrians/persons using YOLO26 21-class or COCO-80 ONNX models (no synthetic optical fallback)",
+                    checked = settings.pedestrianDetectionEnabled,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(pedestrianDetectionEnabled = checked) } },
+                )
+            }
+            item {
+                SettingToggleCard(
+                    title = "Road-User Proximity Warning",
+                    subtitle = "Highlights close vehicles and pedestrians in the forward corridor using relative box scale (non-radar estimate)",
+                    checked = settings.showVehicleProximity,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(showVehicleProximity = checked) } },
+                )
+            }
+            item {
+                SettingToggleCard(
+                    title = "Road Sign Detection",
+                    subtitle = "Detects stop signs on bundled yolo26n.onnx (COCO-80) and all 6 Malaysian road signs on custom 27-class .onnx models",
+                    checked = settings.roadSignDetectionEnabled,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(roadSignDetectionEnabled = checked) } },
+                )
+            }
+            item {
+                SettingToggleCard(
+                    title = "Face Detection (Child / Adult est.)",
+                    subtitle = "Runs strictly on-device in memory using ML Kit + bundled FastFace INT8 ONNX to estimate Child (<18) or Adult age group. No images are saved or uploaded.",
+                    checked = settings.faceDetectionEnabled,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(faceDetectionEnabled = checked) } },
+                )
+            }
+            item {
+                SettingToggleCard(
+                    title = "Auto-Download Local Offline Map",
+                    subtitle = "Automatically caches a compact local OpenStreetMap tile archive on startup for offline viewing around your GPS area (or Kuala Lumpur fallback)",
+                    checked = settings.autoOfflineMapEnabled,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(autoOfflineMapEnabled = checked) } },
+                )
+            }
+            item {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = HudSurfaceDark,
@@ -344,9 +437,9 @@ fun ModelConfigScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Housing vs Illuminated State", style = MaterialTheme.typography.titleMedium, color = TelemetryCyan)
+                        Text("Supported Model Formats", style = MaterialTheme.typography.titleMedium, color = TelemetryCyan)
                         Text(
-                            "A pretrained COCO model only detects the generic traffic light housing box. For Malaysian red/amber/green/arrow/pedestrian state recognition, export your trained model using colab-training/yolo26_malaysia_traffic_light_training.ipynb with labels in ai-model/labels_my_traffic_light.txt.",
+                            "• 27-class custom Malaysian model (signals + vehicles + pedestrian + 6 road signs)\n• 21-class model (signals + vehicles + pedestrian)\n• 20-class model (signals + vehicles)\n• 12-class signal-only model (backward compatible)\n• Standard 80-class COCO YOLO model (auto-maps person→pedestrian, stop sign, car, motorcycle, bus, truck, bicycle & traffic light)",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

@@ -246,6 +246,26 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                             onToggleVoice = {
                                 viewModel.updateSettings { it.copy(voiceEnabled = !it.voiceEnabled) }
                             },
+                            onToggleVehicles = {
+                                viewModel.updateSettings {
+                                    it.copy(vehicleDetectionEnabled = !it.vehicleDetectionEnabled)
+                                }
+                            },
+                            onTogglePedestrians = {
+                                viewModel.updateSettings {
+                                    it.copy(pedestrianDetectionEnabled = !it.pedestrianDetectionEnabled)
+                                }
+                            },
+                            onToggleRoadSigns = {
+                                viewModel.updateSettings {
+                                    it.copy(roadSignDetectionEnabled = !it.roadSignDetectionEnabled)
+                                }
+                            },
+                            onToggleFaces = {
+                                viewModel.updateSettings {
+                                    it.copy(faceDetectionEnabled = !it.faceDetectionEnabled)
+                                }
+                            },
                             onPickVideoTest = viewModel::startVideoTest,
                             onStopVideoTest = viewModel::stopVideoTest,
                             onLocationPermissionGranted = viewModel::refreshGpsIfPermitted,
@@ -263,6 +283,14 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                         GpsMapScreen(
                             geotagged = geotaggedDetections,
                             currentLocation = location,
+                            offlineMapInfo = liveState.offlineMapInfo,
+                            useOfflineMap = settings.useOfflineMap,
+                            offlineMapDownloadProgress = liveState.offlineMapDownloadProgress,
+                            offlineMapDownloadText = liveState.offlineMapDownloadText,
+                            onUploadOfflineMap = viewModel::importOfflineMap,
+                            onAutoDownloadOfflineMap = { viewModel.autoDownloadOfflineMap(silent = false) },
+                            onToggleOfflineMap = viewModel::setOfflineMapEnabled,
+                            onClearOfflineMap = viewModel::clearOfflineMap,
                             onBack = { navController.popBackStack() },
                         )
                     }
@@ -277,7 +305,9 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                         SettingsHubScreen(
                             settings = settings,
                             modelInfo = liveState.modelInfo,
+                            offlineMapInfo = liveState.offlineMapInfo,
                             onOpenModelConfig = { navController.navigate(Routes.MODEL_CONFIG) },
+                            onOpenOfflineMap = { navController.navigate(Routes.GPS_MAP) },
                             onOpenCameraSettings = { navController.navigate(Routes.CAMERA_SETTINGS) },
                             onOpenVoiceSettings = { navController.navigate(Routes.VOICE_SETTINGS) },
                             onOpenLanguageSettings = { navController.navigate(Routes.LANGUAGE_SETTINGS) },
@@ -289,7 +319,9 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                         ModelConfigScreen(
                             settings = settings,
                             modelInfo = liveState.modelInfo,
+                            downloadProgress = liveState.modelDownloadProgress,
                             onImportOnnx = viewModel::importOnnxModel,
+                            onLoadDefaultYolo26n = { viewModel.loadDefaultYolo26n(false) },
                             onClearModel = viewModel::clearOnnxModel,
                             onUpdateSettings = viewModel::updateSettings,
                             onBack = { navController.popBackStack() },

@@ -16,10 +16,53 @@ enum class SignalState(val code: String) {
 }
 
 /**
- * Supported YOLO26 custom classes aligned with Malaysian traffic light datasets.
+ * High-level object category separating road vehicles from traffic signal logic.
+ */
+enum class DetectionCategory {
+    TRAFFIC_SIGNAL,
+    PEDESTRIAN_SIGNAL,
+    VEHICLE,
+    PEDESTRIAN,
+    ROAD_SIGN,
+    INFRASTRUCTURE,
+}
+
+/**
+ * Estimated age group from on-device face age estimation model (not biometric identification).
+ */
+enum class AgeGroup(val label: String) {
+    CHILD("CHILD"),
+    ADULT("ADULT"),
+    UNKNOWN("UNKNOWN"),
+}
+
+/**
+ * Pure Kotlin helper for mapping numeric estimated age to Child vs Adult group.
+ */
+fun classifyAgeGroup(estimatedAge: Float): AgeGroup {
+    if (estimatedAge.isNaN() || estimatedAge.isInfinite() || estimatedAge < 0f || estimatedAge > 120f) {
+        return AgeGroup.UNKNOWN
+    }
+    return if (estimatedAge < 18f) AgeGroup.CHILD else AgeGroup.ADULT
+}
+
+/**
+ * Relative visual proximity estimate derived from bounding-box geometry.
+ * Not a calibrated LiDAR/radar metric distance.
+ */
+enum class VehicleProximity(val label: String) {
+    CLOSE("CLOSE"),
+    MEDIUM("MID"),
+    FAR("FAR"),
+}
+
+/**
+ * Supported YOLO26 custom classes aligned with Malaysian traffic light and vehicle datasets.
+ * Indices 0..11 remain unchanged for backward compatibility with 12-class signal-only models.
  */
 object YoloClassLabels {
     val LABELS: List<String> = listOf(
+        // 0..11: Traffic signals & infrastructure
         "traffic_light",
         "red_light",
         "amber_light",
@@ -32,6 +75,67 @@ object YoloClassLabels {
         "countdown_timer",
         "traffic_light_pole",
         "traffic_light_off",
+        // 12..19: Malaysian road vehicles
+        "car",
+        "motorcycle",
+        "bus",
+        "truck",
+        "van",
+        "lorry",
+        "bicycle",
+        "ambulance",
+        // 20: Vulnerable road users
+        "pedestrian",
+        // 21..26: Malaysian road signs
+        "stop_sign",
+        "speed_limit_sign",
+        "warning_sign",
+        "give_way_sign",
+        "no_entry_sign",
+        "crosswalk_sign",
+    )
+
+    val VEHICLE_CLASSES: Set<String> = setOf(
+        "car",
+        "motorcycle",
+        "motorbike",
+        "bus",
+        "truck",
+        "van",
+        "lorry",
+        "bicycle",
+        "ambulance",
+        "vehicle_rear_lamps",
+    )
+
+    val PEDESTRIAN_CLASSES: Set<String> = setOf(
+        "pedestrian",
+        "person",
+    )
+
+    val ROAD_SIGN_CLASSES: Set<String> = setOf(
+        "stop_sign",
+        "stop sign",
+        "speed_limit_sign",
+        "warning_sign",
+        "give_way_sign",
+        "no_entry_sign",
+        "crosswalk_sign",
+    )
+
+    /**
+     * Standard 80-class COCO label subset mapped directly when a user imports
+     * a stock pretrained YOLO/ONNX model (e.g. yolo11n.onnx / yolo26n.onnx).
+     */
+    val COCO_80_RELEVANT_LABELS: Map<Int, String> = mapOf(
+        0 to "pedestrian",
+        1 to "bicycle",
+        2 to "car",
+        3 to "motorcycle",
+        5 to "bus",
+        7 to "truck",
+        9 to "traffic_light",
+        11 to "stop_sign",
     )
 
     fun stateForClass(label: String): SignalState = when (label.lowercase()) {
@@ -41,9 +145,38 @@ object YoloClassLabels {
         else -> SignalState.UNKNOWN
     }
 
-    fun isVehicleControllingSignal(label: String): Boolean {
+    fun categoryForClass(label: String): DetectionCategory {
         val lower = label.lowercase()
-        return !lower.startsWith("pedestrian_") && lower != "traffic_light_pole" && lower != "countdown_timer"
+        return when {
+            lower in PEDESTRIAN_CLASSES -> DetectionCategory.PEDESTRIAN
+            lower in ROAD_SIGN_CLASSES -> DetectionCategory.ROAD_SIGN
+            lower in VEHICLE_CLASSES -> DetectionCategory.VEHICLE
+            lower.startsWith("pedestrian_") -> DetectionCategory.PEDESTRIAN_SIGNAL
+            lower == "traffic_light_pole" || lower == "countdown_timer" -> DetectionCategory.INFRASTRUCTURE
+            else -> DetectionCategory.TRAFFIC_SIGNAL
+        }
+    }
+
+    fun isVehicle(label: String): Boolean = categoryForClass(label) == DetectionCategory.VEHICLE
+
+    fun isPedestrian(label: String): Boolean = categoryForClass(label) == DetectionCategory.PEDESTRIAN
+
+    fun isRoadSign(label: String): Boolean = categoryForClass(label) == DetectionCategory.ROAD_SIGN
+
+    fun isRoadUser(label: String): Boolean {
+        val cat = categoryForClass(label)
+        return cat == DetectionCategory.VEHICLE || cat == DetectionCategory.PEDESTRIAN
+    }
+
+    fun isVehicleControllingSignal(label: String): Boolean =
+        categoryForClass(label) == DetectionCategory.TRAFFIC_SIGNAL
+
+    fun displayLabel(objectClass: String): String = when (objectClass.lowercase()) {
+        "vehicle_rear_lamps" -> "vehicle (lamps)"
+        "motorbike" -> "motorcycle"
+        "person" -> "pedestrian"
+        "stop sign" -> "stop sign"
+        else -> objectClass.replace("_", " ")
     }
 }
 
@@ -91,6 +224,7 @@ data class RawDetection(
     val confidence: Float,
     val box: NormalizedRect,
     val timestampMs: Long,
+    val category: DetectionCategory = YoloClassLabels.categoryForClass(objectClass),
 )
 
 /**
@@ -107,10 +241,25 @@ data class TrackedDetection(
     val box: NormalizedRect,
     val timestampMs: Long,
     val isPrimary: Boolean = false,
+    val category: DetectionCategory = YoloClassLabels.categoryForClass(objectClass),
+    val proximity: VehicleProximity? = null,
+    val isInPath: Boolean = false,
 )
 
 /**
- * Aggregated result from the Traffic Light Intelligence Engine for a frame.
+ * On-device face detection + estimated child/adult classification result.
+ * Processed strictly in memory without saving or uploading face crops.
+ */
+data class FaceDetectionResult(
+    val trackingId: Int,
+    val box: NormalizedRect,
+    val estimatedAge: Float,
+    val ageGroup: AgeGroup,
+    val confidence: Float,
+)
+
+/**
+ * Aggregated result from the Traffic Light, Vehicle, Pedestrian, Road Sign & Face Intelligence Engine.
  */
 data class IntelligenceFrameResult(
     val detections: List<TrackedDetection>,
@@ -125,6 +274,16 @@ data class IntelligenceFrameResult(
     val inferenceMode: InferenceMode,
     val runtimeBackend: String,
     val timestampMs: Long = System.currentTimeMillis(),
+    val vehicleCount: Int = 0,
+    val vehicleCountsByClass: Map<String, Int> = emptyMap(),
+    val leadVehicleClose: Boolean = false,
+    val pedestrianCount: Int = 0,
+    val pedestrianCloseAhead: Boolean = false,
+    val roadSignCount: Int = 0,
+    val roadSignCountsByClass: Map<String, Int> = emptyMap(),
+    val faces: List<FaceDetectionResult> = emptyList(),
+    val childFaceCount: Int = 0,
+    val adultFaceCount: Int = 0,
 )
 
 /**

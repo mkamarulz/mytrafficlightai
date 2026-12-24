@@ -68,6 +68,9 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  androidResources {
+    noCompress += "onnx"
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -124,6 +127,7 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)
+  implementation(libs.mlkit.face.detection)
   implementation(libs.onnxruntime.android)
   implementation(libs.osmdroid.android)
   implementation(libs.play.services.location)

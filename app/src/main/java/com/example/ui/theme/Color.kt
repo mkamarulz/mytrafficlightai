@@ -36,6 +36,26 @@ val SignalUnknown = Color(0xFF94A3B8)
 val SignalUnknownContainer = Color(0xFF1E293B)
 val SignalUnknownBorder = Color(0xFF475569)
 
+val VehicleBlue = Color(0xFF38BDF8)
+val VehicleBlueContainer = Color(0xFF0C2A3E)
+val VehicleBlueBorder = Color(0xFF0284C7)
+
+val PedestrianAccent = Color(0xFFE879F9)
+val PedestrianContainer = Color(0xFF331438)
+val PedestrianBorder = Color(0xFFA21CAF)
+
+val RoadSignOrange = Color(0xFFFB923C)
+val RoadSignContainer = Color(0xFF3B1D0A)
+val RoadSignBorder = Color(0xFFEA580C)
+
+val FaceChildAccent = Color(0xFF2DD4BF)
+val FaceChildContainer = Color(0xFF0B2F2D)
+val FaceChildBorder = Color(0xFF0D9488)
+
+val FaceAdultAccent = Color(0xFF818CF8)
+val FaceAdultContainer = Color(0xFF1E1F42)
+val FaceAdultBorder = Color(0xFF4F46E5)
+
 // Day/Light Cockpit Fallback
 val HudBackgroundLight = Color(0xFFF4F6FA)
 val HudSurfaceLight = Color(0xFFFFFFFF)
