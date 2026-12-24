@@ -11,13 +11,13 @@
 - **Voice-First Bilingual Alerts** via Android TTS in **English** and **Bahasa Melayu** with cooldown gating and optional alert chimes.
 - **Prerecorded Video Test Mode** via zero-permission Android Photo Picker so you can validate safely without driving.
 - **Local Room Database** storing `traffic_detections`, `detection_sessions`, and `application_settings` with search, filter, multi-select delete, CSV export, and statistics donut charts.
-- **GPS Recording & Interactive Coordinate Map** recording accuracy honestly and flagging fixes worse than `±25m`.
+- **GPS Recording & OpenStreetMap (OSMDroid)** with dark/day map tiles, colored signal pins, accuracy rings (`±>25m` flagged), zero API key required, and external OpenStreetMap/`geo:` launch.
 
 ## Project Structure
 - `app/` — Kotlin + Jetpack Compose Android application (`MainActivity`, `ui/`, `ai/`, `audio/`, `location/`, `data/`, `domain/`)
 - `ai-model/` — Class labels (`labels_my_traffic_light.txt`) & ONNX conversion guide
 - `colab-training/` — Google Colab YOLO26 training & ONNX export notebook
-- `documentation/` — Testing/validation protocol & optional Google Maps SDK guide
+- `documentation/` — Testing/validation protocol & OpenStreetMap setup guide
 - `.github/workflows/` — GitHub Actions CI/CD workflow for tests, lint, APK builds & releases
 
 ## Build & Run

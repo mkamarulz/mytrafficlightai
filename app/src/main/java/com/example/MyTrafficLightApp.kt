@@ -6,6 +6,8 @@ import com.example.audio.VoiceWarningController
 import com.example.data.local.AppDatabase
 import com.example.data.repository.TrafficRepository
 import com.example.location.GpsLocationTracker
+import org.osmdroid.config.Configuration
+import java.io.File
 
 class MyTrafficLightApp : Application() {
     lateinit var database: AppDatabase
@@ -21,6 +23,12 @@ class MyTrafficLightApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Configure OSMDroid with app-private storage (no external storage permissions needed)
+        Configuration.getInstance().apply {
+            userAgentValue = "$packageName/${BuildConfig.VERSION_NAME}"
+            osmdroidBasePath = File(filesDir, "osmdroid").apply { mkdirs() }
+            osmdroidTileCache = File(cacheDir, "osmdroid/tiles").apply { mkdirs() }
+        }
         database = AppDatabase.getInstance(this)
         repository = TrafficRepository(
             detectionDao = database.trafficDetectionDao(),
