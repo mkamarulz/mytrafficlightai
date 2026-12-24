@@ -1,0 +1,41 @@
+package com.example
+
+import android.app.Application
+import com.example.ai.YoloOnnxEngine
+import com.example.audio.VoiceWarningController
+import com.example.data.local.AppDatabase
+import com.example.data.repository.TrafficRepository
+import com.example.location.GpsLocationTracker
+
+class MyTrafficLightApp : Application() {
+    lateinit var database: AppDatabase
+        private set
+    lateinit var repository: TrafficRepository
+        private set
+    lateinit var yoloEngine: YoloOnnxEngine
+        private set
+    lateinit var voiceController: VoiceWarningController
+        private set
+    lateinit var gpsTracker: GpsLocationTracker
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        database = AppDatabase.getInstance(this)
+        repository = TrafficRepository(
+            detectionDao = database.trafficDetectionDao(),
+            sessionDao = database.detectionSessionDao(),
+            settingsDao = database.applicationSettingsDao(),
+        )
+        yoloEngine = YoloOnnxEngine(this)
+        voiceController = VoiceWarningController(this)
+        gpsTracker = GpsLocationTracker(this)
+    }
+
+    override fun onTerminate() {
+        super.onTerminate()
+        voiceController.release()
+        yoloEngine.closeSession()
+        gpsTracker.stop()
+    }
+}

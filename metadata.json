@@ -1,0 +1,6 @@
+{
+  "name": "MyTrafficLight AI",
+  "description": "Malaysian traffic light detection and voice-first driver assistance system powered by YOLO26 ONNX Runtime, CameraX, GPS logging, and bilingual English/Bahasa Melayu alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
