@@ -32,8 +32,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MyTrafficLightAI">
 
-        <!-- Maps powered by OpenStreetMap (OSMDroid) — no API key required -->
-
         <activity
             android:name=".MainActivity"
             android:exported="true"

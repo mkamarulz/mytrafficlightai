@@ -30,7 +30,6 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.FilterChip
@@ -75,7 +74,6 @@ fun HistoryScreen(
     detections: List<TrafficDetectionEntity>,
     onDeleteSelected: (List<Long>) -> Unit,
     onExportCsv: (android.net.Uri, List<TrafficDetectionEntity>, (Boolean, String) -> Unit) -> Unit,
-    onOpenMap: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -138,12 +136,6 @@ fun HistoryScreen(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onOpenMap,
-                        modifier = Modifier.testTag("history_open_map_button"),
-                    ) {
-                        Icon(Icons.Rounded.Map, contentDescription = "Open GPS map", tint = SignalGreen)
-                    }
                     IconButton(
                         onClick = { csvLauncher.launch("mytrafficlight_detections.csv") },
                         enabled = filtered.isNotEmpty(),

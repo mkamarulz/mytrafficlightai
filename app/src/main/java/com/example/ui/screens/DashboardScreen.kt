@@ -31,7 +31,6 @@ import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GpsOff
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
@@ -97,7 +96,6 @@ fun DashboardScreen(
     onStartMonitoring: () -> Unit,
     onStopMonitoring: () -> Unit,
     onOpenLiveCamera: () -> Unit,
-    onOpenMap: () -> Unit,
     onOpenStatistics: () -> Unit,
     onOpenModelConfig: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -467,12 +465,12 @@ fun DashboardScreen(
                             modifier = Modifier.weight(1f).testTag("tile_live_camera"),
                         )
                         QuickModuleTile(
-                            title = "GPS Map",
-                            subtitle = "Recorded junctions",
-                            icon = Icons.Rounded.Map,
+                            title = "History",
+                            subtitle = "Signal logs & CSV",
+                            icon = Icons.Rounded.History,
                             accent = SignalGreen,
-                            onClick = onOpenMap,
-                            modifier = Modifier.weight(1f).testTag("tile_gps_map"),
+                            onClick = onOpenHistory,
+                            modifier = Modifier.weight(1f).testTag("tile_history"),
                         )
                     }
                     Row(

@@ -27,7 +27,6 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -54,7 +53,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.ai.LoadedModelInfo
 import com.example.data.local.ApplicationSettingsEntity
-import com.example.data.map.OfflineMapInfo
 import com.example.domain.i18n.AppStrings
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.CameraResolutionPreset
@@ -73,9 +71,7 @@ import com.example.ui.theme.TelemetryCyan
 fun SettingsHubScreen(
     settings: ApplicationSettingsEntity,
     modelInfo: LoadedModelInfo,
-    offlineMapInfo: OfflineMapInfo = OfflineMapInfo(),
     onOpenModelConfig: () -> Unit,
-    onOpenOfflineMap: () -> Unit = {},
     onOpenCameraSettings: () -> Unit,
     onOpenVoiceSettings: () -> Unit,
     onOpenLanguageSettings: () -> Unit,
@@ -115,20 +111,6 @@ fun SettingsHubScreen(
                     accent = TelemetryCyan,
                     onClick = onOpenModelConfig,
                     tag = "settings_model_row",
-                )
-            }
-            item {
-                SettingsMenuRow(
-                    title = "Offline OpenStreetMap",
-                    subtitle = when {
-                        offlineMapInfo.isLoaded && settings.useOfflineMap -> "Offline active • ${offlineMapInfo.fileName}"
-                        offlineMapInfo.isLoaded -> "Uploaded (${offlineMapInfo.fileName}) • Online active"
-                        else -> "Upload .mbtiles, .sqlite, .zip or .gemf archive"
-                    },
-                    icon = Icons.Rounded.Map,
-                    accent = if (offlineMapInfo.isLoaded && settings.useOfflineMap) SignalGreen else TelemetryCyan,
-                    onClick = onOpenOfflineMap,
-                    tag = "settings_offline_map_row",
                 )
             }
             item {
@@ -419,14 +401,6 @@ fun ModelConfigScreen(
                     subtitle = "Runs strictly on-device in memory using ML Kit + bundled FastFace INT8 ONNX to estimate Child (<18) or Adult age group. No images are saved or uploaded.",
                     checked = settings.faceDetectionEnabled,
                     onCheckedChange = { checked -> onUpdateSettings { it.copy(faceDetectionEnabled = checked) } },
-                )
-            }
-            item {
-                SettingToggleCard(
-                    title = "Auto-Load Bundled Offline Map",
-                    subtitle = "Automatically loads bundled offline map archives from app assets on startup. Bulk downloading from tile.openstreetmap.org is disabled to comply with OpenStreetMap policy.",
-                    checked = settings.autoOfflineMapEnabled,
-                    onCheckedChange = { checked -> onUpdateSettings { it.copy(autoOfflineMapEnabled = checked) } },
                 )
             }
             item {

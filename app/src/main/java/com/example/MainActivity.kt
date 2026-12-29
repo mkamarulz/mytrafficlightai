@@ -56,7 +56,6 @@ import com.example.ui.navigation.Routes
 import com.example.ui.screens.AboutHelpScreen
 import com.example.ui.screens.CameraSettingsScreen
 import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.GpsMapScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.LanguageSettingsScreen
 import com.example.ui.screens.LiveDetectionScreen
@@ -106,7 +105,6 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
     val liveState by viewModel.liveState.collectAsStateWithLifecycle()
     val allDetections by viewModel.allDetections.collectAsStateWithLifecycle()
     val recentDetections by viewModel.recentDetections.collectAsStateWithLifecycle()
-    val geotaggedDetections by viewModel.geotaggedDetections.collectAsStateWithLifecycle()
     val allSessions by viewModel.allSessions.collectAsStateWithLifecycle()
     val location by viewModel.location.collectAsStateWithLifecycle()
 
@@ -225,7 +223,6 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                             onStartMonitoring = viewModel::startMonitoring,
                             onStopMonitoring = viewModel::stopMonitoring,
                             onOpenLiveCamera = { navigateToTab(Routes.LIVE_DETECTION) },
-                            onOpenMap = { navController.navigate(Routes.GPS_MAP) },
                             onOpenStatistics = { navController.navigate(Routes.STATISTICS) },
                             onOpenModelConfig = { navController.navigate(Routes.MODEL_CONFIG) },
                             onOpenSettings = { navigateToTab(Routes.SETTINGS_HUB) },
@@ -279,24 +276,6 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                             detections = allDetections,
                             onDeleteSelected = viewModel::deleteDetections,
                             onExportCsv = viewModel::writeCsvReport,
-                            onOpenMap = { navController.navigate(Routes.GPS_MAP) },
-                        )
-                    }
-                    composable(Routes.GPS_MAP) {
-                        GpsMapScreen(
-                            geotagged = geotaggedDetections,
-                            currentLocation = location,
-                            offlineMapInfo = liveState.offlineMapInfo,
-                            useOfflineMap = settings.useOfflineMap,
-                            offlineMapDownloadProgress = liveState.offlineMapDownloadProgress,
-                            offlineMapDownloadText = liveState.offlineMapDownloadText,
-                            onUploadOfflineMap = viewModel::importOfflineMap,
-                            onSaveViewedOfflineMap = viewModel::saveViewedOfflineMap,
-                            onDownloadOfflineMapUrl = viewModel::downloadOfflineMapFromUrl,
-                            onAutoSaveViewedOfflineMap = viewModel::autoSaveViewedTilesSilently,
-                            onToggleOfflineMap = viewModel::setOfflineMapEnabled,
-                            onClearOfflineMap = viewModel::clearOfflineMap,
-                            onBack = { navController.popBackStack() },
                         )
                     }
                     composable(Routes.STATISTICS) {
@@ -310,9 +289,7 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                         SettingsHubScreen(
                             settings = settings,
                             modelInfo = liveState.modelInfo,
-                            offlineMapInfo = liveState.offlineMapInfo,
                             onOpenModelConfig = { navController.navigate(Routes.MODEL_CONFIG) },
-                            onOpenOfflineMap = { navController.navigate(Routes.GPS_MAP) },
                             onOpenCameraSettings = { navController.navigate(Routes.CAMERA_SETTINGS) },
                             onOpenVoiceSettings = { navController.navigate(Routes.VOICE_SETTINGS) },
                             onOpenLanguageSettings = { navController.navigate(Routes.LANGUAGE_SETTINGS) },

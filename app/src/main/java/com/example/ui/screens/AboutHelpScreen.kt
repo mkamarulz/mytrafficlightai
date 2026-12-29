@@ -115,7 +115,7 @@ fun AboutHelpScreen(
             item {
                 InfoSectionCard(
                     title = "Project Deliverables Included",
-                    body = "• colab-training/yolo26_malaysia_traffic_light_training.ipynb\n• ai-model/MODEL_INTEGRATION_GUIDE.md & labels\n• .github/workflows/android-ci.yml\n• documentation/TESTING_VALIDATION.md\n• documentation/OPENSTREETMAP_SETUP.md\n• README.md installation & APK build guide",
+                    body = "• colab-training/yolo26_malaysia_traffic_light_training.ipynb\n• ai-model/MODEL_INTEGRATION_GUIDE.md & labels\n• .github/workflows/android-ci.yml\n• documentation/TESTING_VALIDATION.md\n• README.md installation & APK build guide",
                 )
                 Spacer(Modifier.height(12.dp))
             }
