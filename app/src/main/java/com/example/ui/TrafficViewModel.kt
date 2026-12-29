@@ -146,14 +146,10 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             if (saved.offlineMapPath.isNotBlank()) {
-                val mapInfo = withContext(Dispatchers.IO) {
-                    OfflineMapManager.inspectArchive(
-                        file = java.io.File(saved.offlineMapPath),
-                        displayName = saved.offlineMapName,
-                    )
-                }
-                if (!mapInfo.isLoaded) {
-                    // Delete stale or incompatible offline archive (e.g., legacy v1 key encoding)
+                val isLegacyAuto = OfflineMapManager.isLegacyAutoArchiveName(saved.offlineMapName) ||
+                    OfflineMapManager.isLegacyAutoArchiveName(java.io.File(saved.offlineMapPath).name)
+                if (isLegacyAuto) {
+                    // Remove legacy auto-scraped cache that violated OSM Tile Usage Policy
                     withContext(Dispatchers.IO) {
                         OfflineMapManager.deleteArchive(saved.offlineMapPath)
                     }
@@ -166,14 +162,31 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
                             useOfflineMap = false,
                         )
                     )
-                    _liveState.update { it.copy(offlineMapInfo = mapInfo) }
-                    if (saved.autoOfflineMapEnabled) {
-                        autoDownloadOfflineMap(silent = true)
-                    }
                 } else {
+                    val mapInfo = withContext(Dispatchers.IO) {
+                        OfflineMapManager.inspectArchive(
+                            file = java.io.File(saved.offlineMapPath),
+                            displayName = saved.offlineMapName,
+                        )
+                    }
+                    if (!mapInfo.isLoaded) {
+                        withContext(Dispatchers.IO) {
+                            OfflineMapManager.deleteArchive(saved.offlineMapPath)
+                        }
+                        val latest = repository.getSettings()
+                        repository.saveSettings(
+                            latest.copy(
+                                offlineMapPath = "",
+                                offlineMapName = "",
+                                offlineMapSizeBytes = 0L,
+                                useOfflineMap = false,
+                            )
+                        )
+                    }
                     _liveState.update { it.copy(offlineMapInfo = mapInfo) }
                 }
             } else if (saved.autoOfflineMapEnabled) {
+                // Only auto-load bundled offline archives from app assets — never bulk-download OSM tiles.
                 val bundledMap = withContext(Dispatchers.IO) {
                     OfflineMapManager.loadBundledOfflineMapIfAvailable(app)
                 }
@@ -188,8 +201,6 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
                         )
                     )
                     _liveState.update { it.copy(offlineMapInfo = bundledMap) }
-                } else {
-                    autoDownloadOfflineMap(silent = true)
                 }
             }
         }
@@ -593,25 +604,19 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun autoDownloadOfflineMap(silent: Boolean = false) {
+    fun saveViewedOfflineMap() {
         if (offlineMapDownloadJob?.isActive == true) return
-        val loc = gpsTracker.location.value
-        val hasLiveGps = loc.isAvailable && loc.latitude != null && loc.longitude != null
-        val centerLat = loc.latitude ?: OfflineMapManager.DEFAULT_KL_LAT
-        val centerLon = loc.longitude ?: OfflineMapManager.DEFAULT_KL_LON
 
         offlineMapDownloadJob = viewModelScope.launch {
             _liveState.update {
                 it.copy(
                     offlineMapDownloadProgress = 0f,
-                    offlineMapDownloadText = "Preparing local OpenStreetMap cache...",
+                    offlineMapDownloadText = "Saving viewed map tiles offline...",
                 )
             }
             val info = withContext(Dispatchers.IO) {
-                OfflineMapManager.autoDownloadLocalOsmArchive(
+                OfflineMapManager.saveViewedTilesOffline(
                     context = app,
-                    centerLat = centerLat,
-                    centerLon = centerLon,
                     onProgress = { progress, label ->
                         _liveState.update {
                             it.copy(
@@ -623,14 +628,13 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             if (info.isLoaded) {
-                val shouldActivateOffline = !silent || hasLiveGps
                 val current = repository.getSettings()
                 repository.saveSettings(
                     current.copy(
                         offlineMapPath = info.filePath,
                         offlineMapName = info.fileName,
                         offlineMapSizeBytes = info.sizeBytes,
-                        useOfflineMap = shouldActivateOffline,
+                        useOfflineMap = true,
                     )
                 )
                 _liveState.update {
@@ -638,7 +642,7 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
                         offlineMapInfo = info,
                         offlineMapDownloadProgress = null,
                         offlineMapDownloadText = "",
-                        statusBanner = if (silent) null else info.statusMessage,
+                        statusBanner = info.statusMessage,
                     )
                 }
             } else {
@@ -648,7 +652,94 @@ class TrafficViewModel(application: Application) : AndroidViewModel(application)
                         offlineMapInfo = if (it.offlineMapInfo.isLoaded) it.offlineMapInfo else info,
                         offlineMapDownloadProgress = null,
                         offlineMapDownloadText = "",
-                        statusBanner = if (silent) null else errorBanner,
+                        statusBanner = errorBanner,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Automatically snapshots tiles the user viewed online into `viewed_osm_cache.sqlite`
+     * without making extra server requests and without overwriting a custom uploaded archive.
+     */
+    fun autoSaveViewedTilesSilently() {
+        if (offlineMapDownloadJob?.isActive == true) return
+        val currentSettings = settings.value
+        val hasCustomArchive = currentSettings.offlineMapName.isNotBlank() &&
+            !currentSettings.offlineMapName.equals(OfflineMapManager.VIEWED_CACHE_FILE_NAME, ignoreCase = true)
+        if (hasCustomArchive) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = OfflineMapManager.saveViewedTilesOffline(app)
+            if (info.isLoaded) {
+                val latest = repository.getSettings()
+                repository.saveSettings(
+                    latest.copy(
+                        offlineMapPath = info.filePath,
+                        offlineMapName = info.fileName,
+                        offlineMapSizeBytes = info.sizeBytes,
+                    )
+                )
+                _liveState.update { it.copy(offlineMapInfo = info) }
+            }
+        }
+    }
+
+    fun downloadOfflineMapFromUrl(rawUrl: String) {
+        if (offlineMapDownloadJob?.isActive == true) return
+        offlineMapDownloadJob = viewModelScope.launch {
+            _liveState.update {
+                it.copy(
+                    offlineMapDownloadProgress = 0f,
+                    offlineMapDownloadText = "Connecting to archive URL...",
+                )
+            }
+            val info = withContext(Dispatchers.IO) {
+                OfflineMapManager.downloadArchiveFromUrl(
+                    context = app,
+                    rawUrl = rawUrl,
+                    onProgress = { progress, label ->
+                        _liveState.update {
+                            it.copy(
+                                offlineMapDownloadProgress = progress,
+                                offlineMapDownloadText = label,
+                            )
+                        }
+                    },
+                )
+            }
+            if (info.isLoaded) {
+                val current = repository.getSettings()
+                if (current.offlineMapPath.isNotBlank() && current.offlineMapPath != info.filePath) {
+                    withContext(Dispatchers.IO) {
+                        OfflineMapManager.deleteArchive(current.offlineMapPath)
+                    }
+                }
+                repository.saveSettings(
+                    current.copy(
+                        offlineMapPath = info.filePath,
+                        offlineMapName = info.fileName,
+                        offlineMapSizeBytes = info.sizeBytes,
+                        useOfflineMap = true,
+                    )
+                )
+                _liveState.update {
+                    it.copy(
+                        offlineMapInfo = info,
+                        offlineMapDownloadProgress = null,
+                        offlineMapDownloadText = "",
+                        statusBanner = info.statusMessage,
+                    )
+                }
+            } else {
+                val errorBanner = info.error?.let { "${info.statusMessage}: $it" } ?: info.statusMessage
+                _liveState.update {
+                    it.copy(
+                        offlineMapInfo = if (it.offlineMapInfo.isLoaded) it.offlineMapInfo else info,
+                        offlineMapDownloadProgress = null,
+                        offlineMapDownloadText = "",
+                        statusBanner = errorBanner,
                     )
                 }
             }

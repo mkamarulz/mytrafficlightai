@@ -4,6 +4,8 @@ import com.example.ai.SignalTracker
 import com.example.ai.YoloPostProcessor
 import com.example.audio.AnnouncementGate
 import com.example.data.map.OfflineMapManager
+import com.example.data.map.OnlineMapResolver
+import com.example.data.map.OnlineMapSource
 import com.example.domain.i18n.AppStrings
 import com.example.domain.model.AgeGroup
 import com.example.domain.model.AppLanguage
@@ -699,16 +701,26 @@ class TrafficLightIntelligenceTest {
     }
 
     @Test
-    fun `offline map tile coordinate math and download plan stay within polite cap`() {
+    fun `offline map tile coordinate math round-trips through OSMDroid sqlite keys`() {
         val kl = OfflineMapManager.latLonToTile(3.1390, 101.6869, 14)
         assertEquals(14, kl.zoom)
         assertTrue(kl.x in 12800..12850)
         assertTrue(kl.y in 8030..8060)
 
-        val plan = OfflineMapManager.buildTileDownloadPlan(3.1390, 101.6869, OfflineMapManager.MAX_AUTO_TILES)
-        assertTrue(plan.isNotEmpty())
-        assertTrue(plan.size <= OfflineMapManager.MAX_AUTO_TILES)
-        assertEquals(plan.size, plan.toSet().size)
+        for (zoom in listOf(0, 1, 8, 12, 14, 15, 18)) {
+            val orig = OfflineMapManager.latLonToTile(3.1390, 101.6869, zoom)
+            val key = OfflineMapManager.sqliteTileKey(orig.zoom, orig.x, orig.y)
+            val decoded = OfflineMapManager.decodeSqliteTileKey(key)
+            assertEquals(orig, decoded)
+        }
+
+        val (lat, lon) = OfflineMapManager.tileCenterLatLon(kl)
+        assertEquals(3.1390, lat, 0.05)
+        assertEquals(101.6869, lon, 0.05)
+
+        assertTrue(OfflineMapManager.isLegacyAutoArchiveName("malaysia_local_auto.sqlite"))
+        assertTrue(OfflineMapManager.isLegacyAutoArchiveName("malaysia_local_auto_v2.sqlite"))
+        assertFalse(OfflineMapManager.isLegacyAutoArchiveName("viewed_osm_cache.sqlite"))
     }
 
     @Test
@@ -754,6 +766,78 @@ class TrafficLightIntelligenceTest {
         assertTrue(OfflineMapManager.isValidImageTile(webp))
         assertFalse(OfflineMapManager.isValidImageTile(htmlError))
         assertFalse(OfflineMapManager.isValidImageTile(tooShort))
+    }
+
+    @Test
+    fun `online map sources use HTTPS trailing slashes and valid health status classification`() {
+        assertTrue(OnlineMapSource.entries.size >= 6)
+        for (source in OnlineMapSource.entries) {
+            assertTrue(source.baseUrls.isNotEmpty())
+            assertTrue(source.minZoom in 0..source.maxZoom)
+            assertTrue(source.attribution.contains("OpenStreetMap"))
+            for (url in source.baseUrls) {
+                assertTrue("URL must be HTTPS: $url", url.startsWith("https://"))
+                assertTrue("URL must end with slash: $url", url.endsWith("/"))
+            }
+            assertTrue(source.probeUrl().endsWith("/0/0/0${source.tileExtension}"))
+        }
+
+        // Verify Esri ArcGIS {z}/{y}/{x} ordering vs OSM {z}/{x}/{y} ordering
+        assertEquals(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/14/8047/12819",
+            OnlineMapSource.ESRI_STREET.tileUrl(zoom = 14, x = 12819, y = 8047),
+        )
+        assertEquals(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/14/8047/12819",
+            OnlineMapSource.ESRI_TOPO.tileUrl(zoom = 14, x = 12819, y = 8047),
+        )
+        assertEquals(
+            "https://tile.openstreetmap.org/14/12819/8047.png",
+            OnlineMapSource.OSM_STANDARD.tileUrl(zoom = 14, x = 12819, y = 8047),
+        )
+
+        assertEquals(OnlineMapSource.ESRI_STREET, OnlineMapSource.byId("esri_street"))
+        assertEquals(OnlineMapSource.ESRI_TOPO, OnlineMapSource.byId("esri_topo"))
+        assertEquals(OnlineMapSource.OSM_DE, OnlineMapSource.byId("osm_de"))
+        assertEquals(OnlineMapSource.ESRI_STREET, OnlineMapSource.byId("nonexistent"))
+        assertEquals(OnlineMapSource.ESRI_TOPO, OnlineMapSource.nextAfter(OnlineMapSource.ESRI_STREET))
+
+        assertTrue(OnlineMapResolver.isHttpStatusHealthy(200))
+        assertTrue(OnlineMapResolver.isHttpStatusHealthy(304))
+        assertTrue(OnlineMapResolver.isHttpStatusHealthy(405))
+        assertFalse(OnlineMapResolver.isHttpStatusHealthy(403))
+        assertFalse(OnlineMapResolver.isHttpStatusHealthy(429))
+        assertFalse(OnlineMapResolver.isHttpStatusHealthy(500))
+        assertFalse(OnlineMapResolver.isHttpStatusHealthy(0))
+    }
+
+    @Test
+    fun `isProbeResponseImage detects HTML error pages and accepts valid image headers`() {
+        val pngHeader = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val jpegHeader = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+        val htmlHeader = "<!DOCTYPE html>".toByteArray(Charsets.US_ASCII)
+
+        assertTrue(OnlineMapResolver.isProbeResponseImage(200, "image/png", pngHeader))
+        assertTrue(OnlineMapResolver.isProbeResponseImage(200, "image/jpeg", jpegHeader))
+        assertTrue(OnlineMapResolver.isProbeResponseImage(206, "application/octet-stream", pngHeader))
+        assertTrue(OnlineMapResolver.isProbeResponseImage(200, "application/octet-stream", jpegHeader))
+        assertTrue(OnlineMapResolver.isProbeResponseImage(304, null, ByteArray(0)))
+        assertFalse(OnlineMapResolver.isProbeResponseImage(200, "text/html", htmlHeader))
+        assertFalse(OnlineMapResolver.isProbeResponseImage(403, "image/png", pngHeader))
+
+        assertTrue(OnlineMapResolver.retryDelayMs(0) < OnlineMapResolver.retryDelayMs(1))
+        assertTrue(OnlineMapResolver.retryDelayMs(1) < OnlineMapResolver.retryDelayMs(2))
+        assertTrue(OnlineMapResolver.retryDelayMs(2) < OnlineMapResolver.retryDelayMs(3))
+    }
+
+    @Test
+    fun `validateArchiveUrl enforces HTTPS supported extensions and blocks OSM scraping`() {
+        assertEquals(null, OfflineMapManager.validateArchiveUrl("https://example.org/maps/malaysia.mbtiles"))
+        assertEquals(null, OfflineMapManager.validateArchiveUrl("https://example.org/maps/kl.sqlite"))
+        assertTrue(OfflineMapManager.validateArchiveUrl("") != null)
+        assertTrue(OfflineMapManager.validateArchiveUrl("http://example.org/malaysia.mbtiles") != null)
+        assertTrue(OfflineMapManager.validateArchiveUrl("https://tile.openstreetmap.org/14/1/1.png") != null)
+        assertTrue(OfflineMapManager.validateArchiveUrl("https://example.org/notes.pdf") != null)
     }
 }
 

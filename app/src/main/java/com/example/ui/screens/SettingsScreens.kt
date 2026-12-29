@@ -423,8 +423,8 @@ fun ModelConfigScreen(
             }
             item {
                 SettingToggleCard(
-                    title = "Auto-Download Local Offline Map",
-                    subtitle = "Automatically caches a compact local OpenStreetMap tile archive on startup for offline viewing around your GPS area (or Kuala Lumpur fallback)",
+                    title = "Auto-Load Bundled Offline Map",
+                    subtitle = "Automatically loads bundled offline map archives from app assets on startup. Bulk downloading from tile.openstreetmap.org is disabled to comply with OpenStreetMap policy.",
                     checked = settings.autoOfflineMapEnabled,
                     onCheckedChange = { checked -> onUpdateSettings { it.copy(autoOfflineMapEnabled = checked) } },
                 )

@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -73,6 +74,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keep the display awake while the driver-assistance app is running in the foreground
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -288,7 +291,9 @@ private fun MyTrafficLightRoot(viewModel: TrafficViewModel) {
                             offlineMapDownloadProgress = liveState.offlineMapDownloadProgress,
                             offlineMapDownloadText = liveState.offlineMapDownloadText,
                             onUploadOfflineMap = viewModel::importOfflineMap,
-                            onAutoDownloadOfflineMap = { viewModel.autoDownloadOfflineMap(silent = false) },
+                            onSaveViewedOfflineMap = viewModel::saveViewedOfflineMap,
+                            onDownloadOfflineMapUrl = viewModel::downloadOfflineMapFromUrl,
+                            onAutoSaveViewedOfflineMap = viewModel::autoSaveViewedTilesSilently,
                             onToggleOfflineMap = viewModel::setOfflineMapEnabled,
                             onClearOfflineMap = viewModel::clearOfflineMap,
                             onBack = { navController.popBackStack() },

@@ -3,6 +3,7 @@ package com.example.data.map
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.MapTileProviderBase
 import org.osmdroid.tileprovider.modules.OfflineTileProvider
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
@@ -15,10 +16,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.ZipFile
 import kotlin.math.PI
+import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.sinh
 import kotlin.math.tan
 
 data class OfflineMapInfo(
@@ -46,22 +49,62 @@ object OfflineMapManager {
 
     private const val MAPS_DIR_NAME = "offline_maps"
     private const val SQLITE_MAGIC = "SQLite format 3\u0000"
-    const val AUTO_MAP_FILE_NAME = "malaysia_local_auto_v2.sqlite"
+    private const val POLICY_CLEANUP_MARKER = ".osm_policy_cleanup_v4"
+    const val VIEWED_CACHE_FILE_NAME = "viewed_osm_cache.sqlite"
     const val DEFAULT_KL_LAT = 3.1390
     const val DEFAULT_KL_LON = 101.6869
-    const val MAX_AUTO_TILES = 64
-    private const val TILE_BASE_URL = "https://tile.openstreetmap.org"
+    val LEGACY_AUTO_MAP_FILES: Set<String> = setOf(
+        "malaysia_local_auto.sqlite",
+        "malaysia_local_auto_v2.sqlite",
+    )
     val SUPPORTED_EXTENSIONS: Set<String> = setOf("mbtiles", "sqlite", "zip", "gemf")
 
     data class OsmTileCoord(val zoom: Int, val x: Int, val y: Int)
 
+    fun isLegacyAutoArchiveName(fileName: String): Boolean {
+        return fileName.lowercase() in LEGACY_AUTO_MAP_FILES
+    }
+
     /**
-     * Exact SQLite primary key formula expected by OSMDroid's `DatabaseFileArchive`:
+     * Exact SQLite primary key formula expected by OSMDroid's `DatabaseFileArchive` & `SqlTileWriter`:
      * `key = ((z << z) + x << z) + y` using 64-bit Long math to prevent overflow at zoom >= 12.
      */
     fun sqliteTileKey(zoom: Int, x: Int, y: Int): Long {
         val z = zoom.toLong()
         return ((z shl zoom) + x.toLong() shl zoom) + y.toLong()
+    }
+
+    /**
+     * Inverse of [sqliteTileKey] for zoom levels 0..21.
+     * Each zoom occupies the disjoint interval `[z * 2^(2z), (z + 1) * 2^(2z))`.
+     */
+    fun decodeSqliteTileKey(key: Long): OsmTileCoord? {
+        if (!isValidOsmdroidSqliteKey(key)) return null
+        if (key == 0L) return OsmTileCoord(0, 0, 0)
+        for (zoom in 1..21) {
+            val z = zoom.toLong()
+            val start = z shl (zoom * 2)
+            val end = (z + 1L) shl (zoom * 2)
+            if (key in start until end) {
+                val offset = key - start
+                val mask = (1L shl zoom) - 1L
+                val x = (offset shr zoom).toInt()
+                val y = (offset and mask).toInt()
+                return OsmTileCoord(zoom, x, y)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Converts a Web Mercator tile coordinate back to the WGS84 latitude/longitude of the tile center.
+     */
+    fun tileCenterLatLon(coord: OsmTileCoord): Pair<Double, Double> {
+        val n = 2.0.pow(coord.zoom.toDouble())
+        val lon = ((coord.x + 0.5) / n) * 360.0 - 180.0
+        val latRad = atan(sinh(PI * (1.0 - 2.0 * (coord.y + 0.5) / n)))
+        val lat = Math.toDegrees(latRad)
+        return lat to lon
     }
 
     /**
@@ -73,7 +116,7 @@ object OfflineMapManager {
     }
 
     /**
-     * Verifies downloaded tile bytes are an actual PNG, JPEG, or WebP image (never an HTML error page).
+     * Verifies tile bytes are an actual PNG, JPEG, or WebP image (never an HTML error page).
      */
     fun isValidImageTile(bytes: ByteArray): Boolean {
         if (bytes.size < 16) return false
@@ -98,40 +141,6 @@ object OfflineMapManager {
         val y = floor((1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n).toInt()
             .coerceIn(0, (n.toInt() - 1).coerceAtLeast(0))
         return OsmTileCoord(zoom, x, y)
-    }
-
-    /**
-     * Builds a compact, polite download plan around [centerLat], [centerLon] capped at [maxTiles].
-     * Uses zooms 12..15 (city overview through junction street level).
-     */
-    fun buildTileDownloadPlan(
-        centerLat: Double,
-        centerLon: Double,
-        maxTiles: Int = MAX_AUTO_TILES,
-    ): List<OsmTileCoord> {
-        val plan = ArrayList<OsmTileCoord>(maxTiles)
-        val zoomRadii = listOf(
-            12 to 1, // 3x3 = 9 tiles
-            13 to 1, // 3x3 = 9 tiles
-            14 to 1, // 3x3 = 9 tiles
-            15 to 2, // 5x5 = 25 tiles -> total 52 tiles <= 64
-        )
-        for ((zoom, radius) in zoomRadii) {
-            val center = latLonToTile(centerLat, centerLon, zoom)
-            val maxIndex = (1 shl zoom) - 1
-            for (dx in -radius..radius) {
-                for (dy in -radius..radius) {
-                    if (plan.size >= maxTiles) return plan
-                    val tx = (center.x + dx).coerceIn(0, maxIndex)
-                    val ty = (center.y + dy).coerceIn(0, maxIndex)
-                    val coord = OsmTileCoord(zoom, tx, ty)
-                    if (coord !in plan) {
-                        plan.add(coord)
-                    }
-                }
-            }
-        }
-        return plan
     }
 
     fun sanitizeArchiveName(rawName: String): String {
@@ -235,6 +244,162 @@ object OfflineMapManager {
         }
     }
 
+    /**
+     * Validates that a user-supplied offline map archive URL uses HTTPS and points to a supported extension.
+     */
+    fun validateArchiveUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return "Please enter an HTTPS URL to a .mbtiles, .sqlite, .zip, or .gemf file."
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            return "Only HTTPS URLs are allowed for downloading offline map archives."
+        }
+        val parsed = try {
+            URL(trimmed)
+        } catch (_: Exception) {
+            return "Invalid URL format."
+        }
+        if (parsed.host.isNullOrBlank()) return "URL is missing a hostname."
+        // Never allow bulk scraping against tile.openstreetmap.org tile paths
+        if (parsed.host.contains("tile.openstreetmap.org", ignoreCase = true)) {
+            return "Direct downloads from tile.openstreetmap.org are blocked by OSM policy. Provide a .mbtiles/.sqlite/.zip/.gemf archive URL instead."
+        }
+        val pathName = parsed.path.substringAfterLast('/')
+        if (pathName.isNotBlank() && !isSupportedExtension(pathName)) {
+            return "URL must point to a .mbtiles, .sqlite, .zip, or .gemf archive."
+        }
+        return null
+    }
+
+    /**
+     * Downloads a user-provided offline OpenStreetMap archive (`.mbtiles`, `.sqlite`, `.zip`, `.gemf`)
+     * over HTTPS with size limit (250 MB), redirect safety, progress reporting, and schema validation.
+     */
+    fun downloadArchiveFromUrl(
+        context: Context,
+        rawUrl: String,
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): OfflineMapInfo {
+        val trimmed = rawUrl.trim()
+        val validationError = validateArchiveUrl(trimmed)
+        if (validationError != null) {
+            return OfflineMapInfo(
+                isLoaded = false,
+                statusMessage = "Invalid archive URL",
+                error = validationError,
+            )
+        }
+
+        val maxBytes = 250L * 1024L * 1024L
+        val rawName = try {
+            URL(trimmed).path.substringAfterLast('/').ifBlank { "downloaded_map.mbtiles" }
+        } catch (_: Exception) {
+            "downloaded_map.mbtiles"
+        }
+        val safeName = sanitizeArchiveName(
+            if (isSupportedExtension(rawName)) rawName else "$rawName.mbtiles"
+        )
+        val mapsDir = File(context.filesDir, MAPS_DIR_NAME).apply { mkdirs() }
+        val tempFile = File(mapsDir, "downloading_$safeName")
+        val targetFile = File(mapsDir, safeName)
+        if (tempFile.exists()) tempFile.delete()
+
+        var conn: HttpURLConnection? = null
+        return try {
+            val userAgent = Configuration.getInstance().userAgentValue
+                ?.takeIf { it.isNotBlank() }
+                ?: "MyTrafficLightAI/1.0 (${context.packageName})"
+            var currentUrl = URL(trimmed)
+            var redirects = 0
+            while (true) {
+                conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 20_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", userAgent)
+                }
+                val code = conn.responseCode
+                if (code in 301..308) {
+                    val loc = conn.getHeaderField("Location")
+                        ?: throw IllegalStateException("Redirect missing Location header")
+                    conn.disconnect()
+                    conn = null
+                    if (redirects >= 4) throw IllegalStateException("Too many redirects")
+                    val resolved = URL(currentUrl, loc)
+                    if (!resolved.protocol.equals("https", ignoreCase = true)) {
+                        throw IllegalStateException("Blocked non-HTTPS redirect")
+                    }
+                    if (resolved.host.contains("tile.openstreetmap.org", ignoreCase = true)) {
+                        throw IllegalStateException("Blocked redirect to tile.openstreetmap.org")
+                    }
+                    currentUrl = resolved
+                    redirects++
+                    continue
+                }
+                if (code != 200) {
+                    throw IllegalStateException("Server returned HTTP $code")
+                }
+                break
+            }
+
+            val totalBytes = conn.contentLengthLong
+            if (totalBytes > maxBytes) {
+                throw IllegalStateException("Archive exceeds 250 MB limit (${formatFileSize(totalBytes)})")
+            }
+
+            var downloaded = 0L
+            val buf = ByteArray(32 * 1024)
+            conn.inputStream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        downloaded += read
+                        if (downloaded > maxBytes) {
+                            throw IllegalStateException("Download exceeded 250 MB safety limit")
+                        }
+                        output.write(buf, 0, read)
+                        if (totalBytes > 0) {
+                            val pct = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.98f)
+                            onProgress(pct, "Downloading ${formatFileSize(downloaded)} / ${formatFileSize(totalBytes)}")
+                        } else {
+                            onProgress(0.5f, "Downloading ${formatFileSize(downloaded)}...")
+                        }
+                    }
+                }
+            }
+
+            onProgress(0.99f, "Validating offline map archive...")
+            val inspected = inspectArchive(tempFile, safeName)
+            if (!inspected.isLoaded) {
+                tempFile.delete()
+                return inspected
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            inspected.copy(
+                filePath = targetFile.absolutePath,
+                fileName = targetFile.name,
+                sizeBytes = targetFile.length(),
+                statusMessage = "Downloaded offline map: ${targetFile.name} (${formatFileSize(targetFile.length())})",
+            )
+        } catch (e: Exception) {
+            tempFile.delete()
+            OfflineMapInfo(
+                isLoaded = false,
+                statusMessage = "Offline map download failed",
+                error = e.message ?: "Unable to download archive",
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     fun inspectArchive(file: File, displayName: String = file.name): OfflineMapInfo {
         if (!file.exists() || file.length() == 0L) {
             return OfflineMapInfo(
@@ -328,131 +493,194 @@ object OfflineMapManager {
     }
 
     /**
-     * Automatically caches a compact regional OpenStreetMap archive into OSMDroid-native SQLite format
-     * (`tiles(key INTEGER PRIMARY KEY, provider TEXT, tile BLOB)` using `DatabaseFileArchive`'s
-     * `((z << z) + x << z) + y` key formula).
-     * Respects OSM tile usage policy with a proper User-Agent, small tile cap (<= 64 tiles), and gentle delay.
+     * Removes legacy auto-scraped SQLite files that violated OSM's bulk-download policy.
      */
-    fun autoDownloadLocalOsmArchive(
+    fun cleanupLegacyScrapedCaches(context: Context): Boolean {
+        val mapsDir = File(context.filesDir, MAPS_DIR_NAME)
+        if (!mapsDir.exists()) return false
+        var deletedAny = false
+        for (legacyName in LEGACY_AUTO_MAP_FILES) {
+            val f = File(mapsDir, legacyName)
+            if (f.exists() && f.delete()) deletedAny = true
+            val tmp = File(mapsDir, "downloading_$legacyName")
+            if (tmp.exists()) tmp.delete()
+        }
+        return deletedAny
+    }
+
+    /**
+     * Clears OSMDroid's local `cache.db` so stale cached error/blocked tiles are purged.
+     */
+    fun clearOsmdroidTileCache(context: Context): Boolean {
+        val cacheDir = Configuration.getInstance().osmdroidTileCache
+            ?: File(context.cacheDir, "osmdroid/tiles")
+        if (!cacheDir.exists()) return false
+        var removed = false
+        for (name in listOf("cache.db", "cache.db-journal", "cache.db-wal", "cache.db-shm")) {
+            val f = File(cacheDir, name)
+            if (f.exists() && f.delete()) removed = true
+        }
+        return removed
+    }
+
+    /**
+     * Runs once after upgrading to remove legacy scraped archives and any previously cached
+     * "Access blocked" tile images from OSMDroid's tile cache.
+     */
+    fun runOneTimeOsmPolicyCleanup(context: Context) {
+        try {
+            val mapsDir = File(context.filesDir, MAPS_DIR_NAME).apply { mkdirs() }
+            val marker = File(mapsDir, POLICY_CLEANUP_MARKER)
+            if (marker.exists()) return
+            cleanupLegacyScrapedCaches(context)
+            clearOsmdroidTileCache(context)
+            OnlineMapResolver.resetLastHealthySource(context)
+            marker.writeText("cleaned")
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Policy-compliant offline export: snapshots ONLY the tiles already viewed during normal
+     * online browsing from OSMDroid's local `cache.db` into an offline SQLite archive.
+     * Makes zero network requests to OpenStreetMap tile servers.
+     */
+    fun saveViewedTilesOffline(
         context: Context,
-        centerLat: Double = DEFAULT_KL_LAT,
-        centerLon: Double = DEFAULT_KL_LON,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): OfflineMapInfo {
-        val mapsDir = File(context.filesDir, MAPS_DIR_NAME).apply { mkdirs() }
-        val targetFile = File(mapsDir, AUTO_MAP_FILE_NAME)
-        val tempFile = File(mapsDir, "downloading_$AUTO_MAP_FILE_NAME")
-        if (tempFile.exists()) tempFile.delete()
-        // Remove legacy v1 cache file that used the incompatible MapTileIndex key encoding
-        val legacyFile = File(mapsDir, "malaysia_local_auto.sqlite")
-        if (legacyFile.exists()) legacyFile.delete()
+        val cacheDir = Configuration.getInstance().osmdroidTileCache
+            ?: File(context.cacheDir, "osmdroid/tiles")
+        val cacheDbFile = File(cacheDir, "cache.db")
+        if (!cacheDbFile.exists() || cacheDbFile.length() == 0L) {
+            return OfflineMapInfo(
+                isLoaded = false,
+                statusMessage = "No viewed tiles cached yet",
+                error = "Pan around the online map first to cache tiles naturally (OSM policy prohibits bulk pre-downloading), or upload a .mbtiles/.sqlite/.zip/.gemf map.",
+            )
+        }
 
-        val plan = buildTileDownloadPlan(centerLat, centerLon, MAX_AUTO_TILES)
-        val userAgent = "MyTrafficLightAI/1.0 (${context.packageName}; offline-tile-cache)"
-        var savedTiles = 0
-        var lastHttpCode = 0
-        var lastError: String? = null
-        var db: SQLiteDatabase? = null
+        val mapsDir = File(context.filesDir, MAPS_DIR_NAME).apply { mkdirs() }
+        val targetFile = File(mapsDir, VIEWED_CACHE_FILE_NAME)
+        val tempFile = File(mapsDir, "saving_$VIEWED_CACHE_FILE_NAME")
+        if (tempFile.exists()) tempFile.delete()
+
+        var srcDb: SQLiteDatabase? = null
+        var dstDb: SQLiteDatabase? = null
 
         return try {
-            db = SQLiteDatabase.openOrCreateDatabase(tempFile, null)
-            db.execSQL("CREATE TABLE IF NOT EXISTS tiles (key INTEGER PRIMARY KEY, provider TEXT, tile BLOB)")
-            db.execSQL("CREATE INDEX IF NOT EXISTS tiles_provider_idx ON tiles(provider)")
-            db.execSQL("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT)")
-            val stmt = db.compileStatement(
+            onProgress(0.15f, "Reading locally cached tiles...")
+            srcDb = SQLiteDatabase.openDatabase(cacheDbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+            val totalRows = try {
+                srcDb.rawQuery("SELECT COUNT(*) FROM tiles WHERE tile IS NOT NULL", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 0
+                }
+            } catch (_: Exception) {
+                0
+            }
+
+            if (totalRows == 0) {
+                srcDb.close()
+                return OfflineMapInfo(
+                    isLoaded = false,
+                    statusMessage = "No viewed tiles cached yet",
+                    error = "Pan around the online map first to cache tiles naturally, or upload a .mbtiles/.sqlite/.zip/.gemf map.",
+                )
+            }
+
+            dstDb = SQLiteDatabase.openOrCreateDatabase(tempFile, null)
+            dstDb.execSQL("CREATE TABLE IF NOT EXISTS tiles (key INTEGER PRIMARY KEY, provider TEXT, tile BLOB)")
+            dstDb.execSQL("CREATE INDEX IF NOT EXISTS tiles_provider_idx ON tiles(provider)")
+            dstDb.execSQL("CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT)")
+
+            val insertStmt = dstDb.compileStatement(
                 "INSERT OR REPLACE INTO tiles (key, provider, tile) VALUES (?, ?, ?)"
             )
 
-            db.beginTransaction()
+            var savedTiles = 0
+            var minZ = Int.MAX_VALUE
+            var maxZ = Int.MIN_VALUE
+            val providerCounts = mutableMapOf<String, Int>()
+            var sumLat = 0.0
+            var sumLon = 0.0
+            var centerSamples = 0
+            var processed = 0
+
+            dstDb.beginTransaction()
             try {
-                for ((index, tile) in plan.withIndex()) {
-                    val urlStr = "$TILE_BASE_URL/${tile.zoom}/${tile.x}/${tile.y}.png"
-                    var conn: HttpURLConnection? = null
-                    try {
-                        conn = openTileConnection(urlStr, userAgent)
-                        val code = conn.responseCode
-                        lastHttpCode = code
-                        if (code == 200) {
-                            val bytes = conn.inputStream.use { it.readBytes() }
-                            if (bytes.size < 512 * 1024 && isValidImageTile(bytes)) {
-                                val key = sqliteTileKey(tile.zoom, tile.x, tile.y)
-                                stmt.clearBindings()
-                                stmt.bindLong(1, key)
-                                stmt.bindString(2, "Mapnik")
-                                stmt.bindBlob(3, bytes)
-                                stmt.executeInsert()
-                                savedTiles++
-                            } else {
-                                lastError = "Tile server returned invalid image data"
+                srcDb.rawQuery(
+                    "SELECT key, provider, tile FROM tiles WHERE tile IS NOT NULL",
+                    null,
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        processed++
+                        val key = cursor.getLong(0)
+                        val provider = cursor.getString(1)?.takeIf { it.isNotBlank() } ?: "Mapnik"
+                        val blob = cursor.getBlob(2)
+                        if (blob != null && isValidOsmdroidSqliteKey(key) && isValidImageTile(blob)) {
+                            insertStmt.clearBindings()
+                            insertStmt.bindLong(1, key)
+                            insertStmt.bindString(2, provider)
+                            insertStmt.bindBlob(3, blob)
+                            insertStmt.executeInsert()
+                            savedTiles++
+                            providerCounts[provider] = (providerCounts[provider] ?: 0) + 1
+                            decodeSqliteTileKey(key)?.let { coord ->
+                                if (coord.zoom < minZ) minZ = coord.zoom
+                                if (coord.zoom > maxZ) maxZ = coord.zoom
+                                val (lat, lon) = tileCenterLatLon(coord)
+                                sumLat += lat
+                                sumLon += lon
+                                centerSamples++
                             }
-                        } else if (code == 403 || code == 429) {
-                            lastError = "Tile server rate-limited or blocked (HTTP $code)"
-                            // Stop hammering the server if blocked/throttled
-                            break
-                        } else {
-                            lastError = "Tile server returned HTTP $code"
                         }
-                    } catch (e: Exception) {
-                        lastError = e.message ?: "Network error"
-                    } finally {
-                        conn?.disconnect()
-                    }
-
-                    val progress = (index + 1).toFloat() / plan.size.toFloat()
-                    onProgress(progress, "Caching OSM tiles ${index + 1}/${plan.size}...")
-
-                    // Polite rate limit to comply with OpenStreetMap tile usage policy
-                    if (index < plan.lastIndex) {
-                        try {
-                            Thread.sleep(90L)
-                        } catch (_: InterruptedException) {
-                            break
+                        if (processed % 20 == 0 || processed == totalRows) {
+                            val pct = 0.15f + 0.8f * (processed.toFloat() / totalRows.toFloat()).coerceIn(0f, 1f)
+                            onProgress(pct, "Saving viewed tiles $savedTiles/$totalRows...")
                         }
                     }
                 }
 
                 if (savedTiles > 0) {
-                    val metaStmt = db.compileStatement(
+                    val resolvedMinZ = if (minZ == Int.MAX_VALUE) 4 else minZ.coerceIn(0, 20)
+                    val resolvedMaxZ = if (maxZ == Int.MIN_VALUE) 19 else maxZ.coerceIn(resolvedMinZ, 21)
+                    val centerLat = if (centerSamples > 0) sumLat / centerSamples else DEFAULT_KL_LAT
+                    val centerLon = if (centerSamples > 0) sumLon / centerSamples else DEFAULT_KL_LON
+                    val metaStmt = dstDb.compileStatement(
                         "INSERT OR REPLACE INTO metadata (name, value) VALUES (?, ?)"
                     )
-                    val metadataEntries = listOf(
+                    val metaEntries = listOf(
                         "format" to "png",
-                        "minzoom" to "12",
-                        "maxzoom" to "15",
-                        "center" to "$centerLon,$centerLat,14",
+                        "minzoom" to resolvedMinZ.toString(),
+                        "maxzoom" to resolvedMaxZ.toString(),
+                        "center" to "$centerLon,$centerLat,${14.coerceIn(resolvedMinZ, resolvedMaxZ)}",
                         "key_schema" to "osmdroid_database_v1",
                     )
-                    for ((k, v) in metadataEntries) {
+                    for ((k, v) in metaEntries) {
                         metaStmt.clearBindings()
                         metaStmt.bindString(1, k)
                         metaStmt.bindString(2, v)
                         metaStmt.executeInsert()
                     }
                     metaStmt.close()
-                    db.setTransactionSuccessful()
+                    dstDb.setTransactionSuccessful()
                 }
             } finally {
-                db.endTransaction()
+                dstDb.endTransaction()
             }
 
-            stmt.close()
-            db.close()
-            db = null
+            insertStmt.close()
+            dstDb.close()
+            dstDb = null
+            srcDb.close()
+            srcDb = null
 
             if (savedTiles == 0) {
                 tempFile.delete()
-                val statusMsg = when {
-                    lastHttpCode == 403 || lastHttpCode == 429 ->
-                        "OpenStreetMap temporarily unavailable (HTTP $lastHttpCode)"
-                    lastHttpCode > 0 ->
-                        "Could not download map tiles (HTTP $lastHttpCode)"
-                    else ->
-                        "Could not download offline OSM tiles (no network)"
-                }
                 return OfflineMapInfo(
                     isLoaded = false,
-                    statusMessage = statusMsg,
-                    error = lastError ?: "Check internet connection or upload a .mbtiles/.sqlite/.zip/.gemf map manually.",
+                    statusMessage = "No valid viewed tiles found",
+                    error = "Pan around the online map to load street tiles first, or upload a .mbtiles/.sqlite/.zip/.gemf map.",
                 )
             }
 
@@ -462,60 +690,42 @@ object OfflineMapManager {
                 tempFile.delete()
             }
 
+            val resolvedMinZ = if (minZ == Int.MAX_VALUE) 4 else minZ.coerceIn(0, 20)
+            val resolvedMaxZ = if (maxZ == Int.MIN_VALUE) 19 else maxZ.coerceIn(resolvedMinZ, 21)
+            val primaryProvider = providerCounts.maxByOrNull { it.value }?.key ?: "Mapnik"
+            val centerLat = if (centerSamples > 0) sumLat / centerSamples else DEFAULT_KL_LAT
+            val centerLon = if (centerSamples > 0) sumLon / centerSamples else DEFAULT_KL_LON
+
             OfflineMapInfo(
                 isLoaded = true,
-                fileName = AUTO_MAP_FILE_NAME,
+                fileName = VIEWED_CACHE_FILE_NAME,
                 filePath = targetFile.absolutePath,
                 sizeBytes = targetFile.length(),
                 format = "SQLITE",
-                tileSourceName = "Mapnik",
+                tileSourceName = primaryProvider,
                 tileExtension = ".png",
-                minZoom = 12,
-                maxZoom = 15,
+                minZoom = resolvedMinZ,
+                maxZoom = resolvedMaxZ,
                 centerLat = centerLat,
                 centerLon = centerLon,
-                statusMessage = "Auto-cached $savedTiles local OSM tiles (${formatFileSize(targetFile.length())})",
+                statusMessage = "Saved $savedTiles viewed tiles offline (${formatFileSize(targetFile.length())})",
             )
         } catch (e: Exception) {
             try {
-                db?.close()
+                srcDb?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                dstDb?.close()
             } catch (_: Exception) {
             }
             tempFile.delete()
             OfflineMapInfo(
                 isLoaded = false,
-                statusMessage = "Auto offline map download failed",
-                error = e.message ?: "Unable to cache OpenStreetMap tiles",
+                statusMessage = "Could not save viewed tiles offline",
+                error = e.message ?: "Unable to read local OSMDroid tile cache",
             )
         }
-    }
-
-    private fun openTileConnection(urlStr: String, userAgent: String): HttpURLConnection {
-        var currentUrl = URL(urlStr)
-        var redirects = 0
-        while (redirects < 4) {
-            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept", "image/png,image/*;q=0.8")
-            }
-            val code = conn.responseCode
-            if (code in 301..308) {
-                val loc = conn.getHeaderField("Location") ?: return conn
-                conn.disconnect()
-                if (!loc.startsWith("https://", ignoreCase = true)) {
-                    throw IllegalStateException("Blocked non-HTTPS tile redirect")
-                }
-                currentUrl = URL(loc)
-                redirects++
-                continue
-            }
-            return conn
-        }
-        throw IllegalStateException("Too many redirects while fetching map tile")
     }
 
     /**
