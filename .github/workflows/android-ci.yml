@@ -1,4 +1,4 @@
-name: Android CI & Release - MyTrafficLight AI
+name: Android CI & CD - MyTrafficLight AI
 
 on:
   push:
@@ -19,21 +19,44 @@ on:
         type: string
         default: "v1.0.0"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
+  build-test-analyze:
+    name: Build, Test & Analyze (Android CLI)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
         with:
           distribution: "temurin"
-          java-version: "17"
+          java-version: "21"
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Install Android CLI
+        run: |
+          curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash
+          echo "$HOME/.android/bin" >> "$GITHUB_PATH"
+
+      - name: Configure Android SDK with Android CLI
+        run: |
+          SDK_PATH="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          mkdir -p "$SDK_PATH"
+          echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
+          android -V
+          android --sdk="$SDK_PATH" info
+          android --sdk="$SDK_PATH" sdk install platform-tools platforms/android-37
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
@@ -43,14 +66,14 @@ jobs:
           test -f ai-model/labels_my_traffic_light.txt
           echo "Label count: $(wc -l < ai-model/labels_my_traffic_light.txt)"
 
-      - name: Run JVM & Robolectric unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+      - name: Run JVM & Robolectric unit tests (Android CLI)
+        run: android build :app:testDebugUnitTest -- --no-daemon
 
-      - name: Run Android Lint
-        run: ./gradlew :app:lintDebug --no-daemon
+      - name: Run Android Lint (Android CLI)
+        run: android build :app:lintDebug -- --no-daemon
 
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Build Debug APK (Android CLI)
+        run: android build :app@debug -- --no-daemon
 
       - name: Package APK into release folder
         run: |
@@ -59,33 +82,44 @@ jobs:
           sha256sum release/MyTrafficLightAI-debug.apk > release/MyTrafficLightAI-debug.apk.sha256
           ls -lh release/
 
-      - name: Upload release APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Analyze APK with Android CLI
+        run: |
+          echo "## APK Analysis (Android CLI)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          android analyze release/MyTrafficLightAI-debug.apk | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          android analyze --format=json release/MyTrafficLightAI-debug.apk > release/MyTrafficLightAI-debug-analysis.json
+
+      - name: Upload release APK & analysis artifact
+        uses: actions/upload-artifact@v7
         with:
           name: mytrafficlight-ai-release-apk
           path: |
             release/*.apk
             release/*.sha256
+            release/*.json
           if-no-files-found: error
 
   publish-release:
-    needs: build-and-test
+    name: Publish GitHub Release
+    needs: build-test-analyze
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Download release APK artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: mytrafficlight-ai-release-apk
           path: release/
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           files: |
             release/*.apk
             release/*.sha256
+            release/*.json
           generate_release_notes: true

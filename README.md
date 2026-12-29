@@ -22,15 +22,28 @@
 - `.github/workflows/android-ci.yml` — GitHub Actions CI/CD workflow for tests, lint, APK builds & GitHub Releases
 
 ## Build & Run
+Requires **JDK 21** and **Gradle 9.9.4** (configured via the Gradle wrapper).
+
+Using **Android CLI** (recommended for CI & local workflows):
 ```bash
 # Run unit & Robolectric tests
-./gradlew :app:testDebugUnitTest
+android build :app:testDebugUnitTest
 
 # Build debug APK
+android build :app@debug
+
+# Analyze APK metadata, permissions & DEX metrics
+android analyze release/MyTrafficLightAI-debug.apk
+```
+
+Or using Gradle directly:
+```bash
+./gradlew :app:testDebugUnitTest
 ./gradlew :app:assembleDebug
 ```
 Output APK: `app/build/outputs/apk/debug/app-debug.apk` (packaged to `release/MyTrafficLightAI-debug.apk`).
 
-## GitHub Actions & Releases
-- Every push and pull request runs unit tests, Android Lint, builds the APK, and uploads `release/*.apk` + `.sha256` as workflow artifacts.
-- Push a version tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) or manually trigger the workflow with `publish_release: true` to attach the APK directly to a GitHub Release.
+## GitHub Actions CI/CD & Releases
+- Uses Google's official **Android CLI** (`android sdk install`, `android build`, `android analyze`) with **JDK 21**, **Gradle 9.9.4**, and the latest GitHub Actions (`checkout@v7`, `setup-java@v6`, `setup-gradle@v6`, `upload-artifact@v7`, `download-artifact@v8`, `action-gh-release@v3`).
+- Every push and pull request runs unit tests, Android Lint, builds and analyzes the APK, and uploads `release/*.apk`, `.sha256`, and analysis JSON as workflow artifacts.
+- Push a version tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) or manually trigger the workflow with `publish_release: true` to attach the APK directly to a GitHub Release (recommended because the ~142 MB APK exceeds GitHub's 100 MB per-file normal git push limit).
